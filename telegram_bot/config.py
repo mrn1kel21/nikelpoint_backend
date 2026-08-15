@@ -13,10 +13,10 @@ logging.basicConfig(
 logger = logging.getLogger("telegram_bot")
 
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
-BACKEND_URL = os.getenv("BACKEND_URL", "https://reactsitenikelpvz-wxca.vercel.app").rstrip("/")
+BACKEND_URL = os.getenv("BACKEND_URL", "https://nikelpoint-backend.vercel.app").rstrip("/")
 PROXY_URL = os.getenv("TELEGRAM_PROXY")
 BOT_INTERNAL_KEY = os.getenv("INTERNAL_BOT_KEY", "")
-SITE_URL = os.getenv("SITE_URL", "https://reactsitenikelpvz.vercel.app")
+SITE_URL = os.getenv("SITE_URL", "https://nikelpoint-frontend.vercel.app")
 
 SHIFTS_PER_PAGE = 5
 
