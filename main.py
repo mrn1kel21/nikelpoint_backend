@@ -1955,7 +1955,7 @@ async def oauth_login(data: OAuthLoginRequest, db: Session = Depends(get_db)):
     target_uid = data.uid
     target_email = data.email
 
-    clean_redirect_uri = (data.redirect_uri or "https://nikelpoint-backend.vercel.app/auth/oauth/vk/callback").rstrip('/')
+    clean_redirect_uri = (data.redirect_uri or "https://nikelpoint-frontend.vercel.app/auth/oauth/vk/callback").rstrip('/')
 
     if data.provider == "yandex":
         if data.code:
@@ -2249,7 +2249,7 @@ async def vk_callback_get(
 
     client_id = VK_CLIENT_ID_ANDROID or VK_CLIENT_ID
     client_secret = VK_CLIENT_SECRET_ANDROID or VK_CLIENT_SECRET
-    redirect_uri = "https://nikelpoint-backend.vercel.app/auth/oauth/vk/callback"
+    redirect_uri = "https://nikelpoint-frontend.vercel.app/auth/oauth/vk/callback"
 
     payload = {
         "grant_type": "authorization_code",
@@ -2496,7 +2496,7 @@ async def yandex_callback_get(
 
     # 1. Формируем ТОЧНЫЙ redirect_uri (он должен совпадать с тем, что отправляло приложение)
     # Используем ваш публичный домен:
-    redirect_uri = "https://nikelpoint-backend.vercel.app/auth/oauth/yandex/callback"
+    redirect_uri = "https://nikelpoint-frontend.vercel.app/auth/oauth/yandex/callback"
 
     # 2. Обмениваем code на access_token от Яндекс
     async with httpx.AsyncClient(timeout=10.0) as client:
