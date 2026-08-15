@@ -1,0 +1,16 @@
+fastapi
+uvicorn[standard]
+sqlalchemy
+psycopg2-binary
+bcrypt
+python-jose[cryptography]
+pydantic[email]
+python-multipart
+aiogram
+python-dotenv
+aiohttp
+httpx
+pywebpush
+resend
+python-magic
+slowapi
