@@ -884,8 +884,8 @@ class OAuthLoginRequest(BaseModel):
     provider: Literal["yandex", "telegram", "vk", "mailru", "google"]
     uid: str | None = None
     code: str | None = None
-    code_verifier: str | None = None  # 👈 ДОБАВЛЕНО ДЛЯ VK ID 2.7.2 (PKCE)
-    state: str | None = None          # 👈 ДОБАВЛЕНО ДЛЯ VK ID 2.7.2
+    code_verifier: str | None = None
+    state: str | None = None
     device_id: str | None = None
     email: str | None = None
     redirect_uri: str | None = None
@@ -894,8 +894,8 @@ class OAuthLoginRequest(BaseModel):
 
 class VkBindRequest(BaseModel):
     code: str | None = None
-    code_verifier: str | None = None  # 👈 ДОБАВЛЕНО
-    state: str | None = None          # 👈 ДОБАВЛЕНО
+    code_verifier: str | None = None
+    state: str | None = None
     device_id: str | None = None
     redirect_uri: str | None = None
     uid: str | None = None
@@ -2003,41 +2003,22 @@ async def oauth_login(data: OAuthLoginRequest, db: Session = Depends(get_db)):
 
     elif data.provider == "vk":
         if data.code:
-            client_id = VK_CLIENT_ID_ANDROID or VK_CLIENT_ID
-            client_secret = VK_CLIENT_SECRET_ANDROID or VK_CLIENT_SECRET
-            
-            # В соответствие с документацией VK ID SDK 2.7.2
-            payload = {
-                "grant_type": "authorization_code",
-                "code": data.code,
-                "client_id": client_id,
-                "client_secret": client_secret,
-                "device_id": data.device_id or "mobile_app",
-                "redirect_uri": clean_redirect_uri,
-            }
-            if data.code_verifier:
-                payload["code_verifier"] = data.code_verifier
-            if data.state:
-                payload["state"] = data.state
+            # Для мобильного приложения используем переданный redirect_uri (vk54716282://vk.ru/blank.html)
+            redirect_uri = data.redirect_uri or clean_redirect_uri
 
-            async with httpx.AsyncClient(timeout=10.0) as client:
-                token_res = await client.post(
-                    "https://id.vk.ru/oauth2/auth",  # 👈 Использование нового VK ID endpoint
-                    data=payload
-                )
-                if not token_res.is_success:
-                    print(f"[VK ID ERROR] {token_res.status_code}: {token_res.text}")
-                    return {"register": True, "provider": "vk", "uid": None, "email": ""}
-                
-                token_data = token_res.json()
-                target_uid = str(token_data.get("user_id") or token_data.get("userId") or "")
-                target_email = token_data.get("email") or ""
-                
+            target_uid, target_email = await exchange_vk_code_for_user_info(
+                code=data.code,
+                code_verifier=data.code_verifier,
+                device_id=data.device_id,
+                redirect_uri=redirect_uri,
+                state=data.state
+            )
+
         if not target_uid:
             return {"register": True, "provider": "vk", "uid": None, "email": ""}
-            
+
         u = db.scalar(select(User).where(User.vk_id == target_uid))
-        
+
         # Авто-связывание по Email
         if not u and target_email:
             u = db.scalar(select(User).where(User.email == target_email.lower()))
@@ -2086,10 +2067,24 @@ async def oauth_login(data: OAuthLoginRequest, db: Session = Depends(get_db)):
 
 @app.post("/auth/vk-bind")
 async def bind_vk(data: VkBindRequest, u: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """
+    Привязка VK ID к текущему профилю (работает как с готовым uid, так и через обмен code с PKCE).
+    """
     target_uid = data.uid
+
+    if not target_uid and data.code:
+        redirect_uri = data.redirect_uri or "vk54716282://vk.ru/blank.html"
+        target_uid, _ = await exchange_vk_code_for_user_info(
+            code=data.code,
+            code_verifier=data.code_verifier,
+            device_id=data.device_id,
+            redirect_uri=redirect_uri,
+            state=data.state
+        )
+
     if not target_uid:
-        raise HTTPException(400, "Не передан UID пользователя")
-        
+        raise HTTPException(400, "Не удалось определить VK ID пользователя")
+
     existing = db.scalar(select(User).where(User.vk_id == target_uid, User.id != u.id))
     if existing:
         raise HTTPException(400, "Этот VK ID уже привязан к другому аккаунту")
@@ -2211,7 +2206,7 @@ def unbind_vk(
     db: Session = Depends(get_db)
 ):
     """
-    Отвязка аккаунта ВКонтакте (универсально для Web и Android).
+    Отвязка аккаунта ВКонтакте.
     """
     if not u.vk_id:
         raise HTTPException(status_code=400, detail="Аккаунт ВКонтакте не привязан")
@@ -2225,14 +2220,14 @@ def unbind_vk(
 async def vk_callback_get(
     request: Request,
     code: str = Query(None),
-    code_verifier: str = Query(None), # 👈 Для обработки PKCE из браузера
+    code_verifier: str = Query(None),
     device_id: str = Query(None),
     state: str = Query(None),
     error: str = Query(None),
     db: Session = Depends(get_db)
 ):
     """
-    Callback VK ID с обменом Authorization Code на токены через id.vk.ru (с поддержкой PKCE)
+    Callback VK ID для веб-версии сайта (через перенаправление редиректа).
     """
     if error or not code:
         return HTMLResponse(content=f"""
@@ -2247,38 +2242,15 @@ async def vk_callback_get(
             </html>
         """)
 
-    client_id = VK_CLIENT_ID_ANDROID or VK_CLIENT_ID
-    client_secret = VK_CLIENT_SECRET_ANDROID or VK_CLIENT_SECRET
     redirect_uri = "https://nikelpoint-frontend.vercel.app/auth/oauth/vk/callback"
 
-    payload = {
-        "grant_type": "authorization_code",
-        "code": code,
-        "device_id": device_id or "mobile_browser",
-        "client_id": client_id,
-        "client_secret": client_secret,
-        "redirect_uri": redirect_uri
-    }
-    if code_verifier:
-        payload["code_verifier"] = code_verifier
-    if state:
-        payload["state"] = state
-
-    async with httpx.AsyncClient(timeout=10.0) as client:
-        token_res = await client.post("https://id.vk.ru/oauth2/auth", data=payload)
-
-        if not token_res.is_success:
-            return HTMLResponse(content=f"""
-                <body style="background:#0b1220;color:#fff;font-family:sans-serif;padding:30px;">
-                    <h2>Ошибка получения токена VK ID</h2>
-                    <p><b>Код ответа:</b> {token_res.status_code}</p>
-                    <p><b>Детали:</b> {token_res.text}</p>
-                </body>
-            """)
-
-        token_data = token_res.json()
-        target_uid = str(token_data.get("user_id") or token_data.get("userId") or "")
-        target_email = token_data.get("email") or ""
+    target_uid, target_email = await exchange_vk_code_for_user_info(
+        code=code,
+        code_verifier=code_verifier,
+        device_id=device_id,
+        redirect_uri=redirect_uri,
+        state=state
+    )
 
     if not target_uid:
         return HTMLResponse(content="<h2>Ошибка: не удалось извлечь User ID из ответа VK ID</h2>")
@@ -2293,7 +2265,7 @@ async def vk_callback_get(
             db.commit()
 
     if not u:
-        redirect_app_url = f"nikelpoint://oauth?register=true&provider=vk&uid={target_uid}&email={target_email}"
+        redirect_app_url = f"nikelpoint://oauth?register=true&provider=vk&uid={target_uid}&email={target_email or ''}"
     elif not u.is_active:
         redirect_app_url = "nikelpoint://oauth?error=account_disabled"
     else:
@@ -2320,6 +2292,61 @@ async def vk_callback_get(
         </body>
         </html>
     """)
+
+async def exchange_vk_code_for_user_info(
+    code: str,
+    code_verifier: str | None,
+    device_id: str | None,
+    redirect_uri: str,
+    state: str | None = None
+) -> tuple[str | None, str | None]:
+    """
+    Обменивает authorization_code на access_token по протоколу VK ID PKCE
+    и возвращает (user_id, email).
+    """
+    client_id = VK_CLIENT_ID_ANDROID or VK_CLIENT_ID or "54716282"
+    client_secret = VK_CLIENT_SECRET_ANDROID or VK_CLIENT_SECRET
+
+    payload = {
+        "grant_type": "authorization_code",
+        "code": code,
+        "client_id": client_id,
+        "device_id": device_id or "mobile_app",
+        "redirect_uri": redirect_uri,
+    }
+    if client_secret:
+        payload["client_secret"] = client_secret
+    if code_verifier:
+        payload["code_verifier"] = code_verifier
+    if state:
+        payload["state"] = state
+
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        # 1. Запрос токена в VK ID
+        token_res = await client.post("https://id.vk.ru/oauth2/auth", data=payload)
+        if not token_res.is_success:
+            print(f"[VK ID PKCE ERROR] Status: {token_res.status_code}, Body: {token_res.text}")
+            return None, None
+
+        token_data = token_res.json()
+        target_uid = str(token_data.get("user_id") or token_data.get("userId") or "")
+        target_email = token_data.get("email") or ""
+
+        # 2. Если email не вернулся в токене, запрашиваем user_info
+        if not target_email and token_data.get("access_token"):
+            info_res = await client.post(
+                "https://id.vk.ru/oauth2/user_info",
+                data={
+                    "client_id": client_id,
+                    "access_token": token_data["access_token"],
+                    "device_id": device_id or "mobile_app"
+                }
+            )
+            if info_res.is_success:
+                user_info = info_res.json().get("user", {})
+                target_email = user_info.get("email", "")
+
+        return target_uid or None, target_email or None
 
 @app.post("/auth/yandex-bind")
 async def bind_yandex(data: YandexBindRequest, u: User = Depends(get_current_user), db: Session = Depends(get_db)):
