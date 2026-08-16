@@ -14,7 +14,7 @@ logger = logging.getLogger("max_bot")
 
 MAX_TOKEN = os.getenv("MAX_TOKEN", "")
 # По умолчанию используем локальный сетевой адрес контейнера для мгновенной связи с базой данных
-BACKEND_URL = os.getenv("BACKEND_URL", "http://127.0.0.1:8000").rstrip("/")
+BACKEND_URL = os.getenv("BACKEND_URL", "https://nikelpoint-backend.onrender.com").rstrip("/")
 BOT_INTERNAL_KEY = os.getenv("INTERNAL_BOT_KEY", "")
 SITE_URL = os.getenv("SITE_URL", "http://127.0.0.1:5173")
 

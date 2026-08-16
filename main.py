@@ -524,7 +524,7 @@ app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 app.add_middleware(
     CORSMiddleware, 
     allow_origins=[
-        "https://nikelpoint-backend.vercel.app", 
+        "https://nikelpoint-backend.onrender.com",
         "http://localhost:5173",
         "http://127.0.0.1:5173",
         "http://192.168.0.102:5173",
