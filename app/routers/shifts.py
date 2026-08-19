@@ -1,31 +1,57 @@
+from datetime import datetime, timezone
 from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db, save_obj, get_or_404
 from app.core.security import get_current_user, get_manager_user, get_current_admin, now_utc
 from app.models.shift import Shift, ShiftRate
 from app.models.pvz import PVZ
+from app.models.user import User
+from app.models.common import SeasonalPrize
 from app.schemas.shift import ShiftOut, ShiftOpenRequest, ShiftCloseRequest, ManualShiftRequest, UpdateShiftRatesRequest
 from app.services.push import add_notification
 from app.services.websocket import broadcast_pvz_shift_status, broadcast_data_update
 from app.services.shift_tasks import get_rate_for_role
+from app.services.telegram import file_url
 
 router = APIRouter(tags=["Shifts"])
 
+# --- УНИВЕРСАЛЬНЫЙ СПИСОК СМЕН ---
+
 @router.get("/shifts")
-def get_unified_shifts(scope: Literal["my", "managed", "all"] = "my", u = Depends(get_current_user), db: Session = Depends(get_db)):
+def get_unified_shifts(
+    scope: Literal["my", "managed", "all"] = "my",
+    u: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
     if scope == "my":
         return db.scalars(select(Shift).where(Shift.user_id == u.id).order_by(Shift.start_time.desc())).all()
     elif scope in ("managed", "all"):
-        if u.role not in ("manager", "owner", "admin"): raise HTTPException(403)
+        if u.role not in ("manager", "owner", "admin"):
+            raise HTTPException(403, "Доступ запрещен")
         return db.scalars(select(Shift).order_by(Shift.start_time.desc())).all()
 
+# --- СМЕНЫ ПВЗ ---
+
+@router.get("/shift/pvz/{pvz_id}")
+def get_pvz_shifts(
+    pvz_id: int, 
+    u: User = Depends(get_current_user), 
+    db: Session = Depends(get_db)
+):
+    shifts = db.scalars(select(Shift).where(Shift.pvz_id == pvz_id, Shift.status == "active")).all()
+    return {
+        "main_employee": next((s for s in shifts if s.shift_role == "main_employee"), None), 
+        "additional_employee": next((s for s in shifts if s.shift_role == "additional_employee"), None)
+    }
+
 @router.post("/shift/open", response_model=ShiftOut)
-def open_shift(data: ShiftOpenRequest, bg_tasks: BackgroundTasks, u = Depends(get_current_user), db: Session = Depends(get_db)):
+def open_shift(data: ShiftOpenRequest, bg_tasks: BackgroundTasks, u: User = Depends(get_current_user), db: Session = Depends(get_db)):
     p = get_or_404(db, PVZ, data.pvz_id)
-    if db.scalar(select(Shift).where(Shift.user_id == u.id, Shift.status == "active")): raise HTTPException(400, "У вас уже есть активная смена")
+    if db.scalar(select(Shift).where(Shift.user_id == u.id, Shift.status == "active")):
+        raise HTTPException(400, "У вас уже есть активная смена")
     s = Shift(user_id=u.id, user_full_name=u.full_name or u.login, pvz_id=p.id, pvz_name=p.name, shift_role=data.shift_role, start_time=now_utc(), box_count=data.box_count)
     p.has_active_shift = True
     saved = save_obj(db, s)
@@ -34,16 +60,179 @@ def open_shift(data: ShiftOpenRequest, bg_tasks: BackgroundTasks, u = Depends(ge
     return saved
 
 @router.post("/shift/close", response_model=ShiftOut)
-def close_shift(data: ShiftCloseRequest, bg_tasks: BackgroundTasks, u = Depends(get_current_user), db: Session = Depends(get_db)):
+def close_shift(data: ShiftCloseRequest, bg_tasks: BackgroundTasks, u: User = Depends(get_current_user), db: Session = Depends(get_db)):
     s = get_or_404(db, Shift, data.shift_id)
-    if s.user_id != u.id or s.status == "closed": raise HTTPException(403)
+    if s.user_id != u.id or s.status == "closed":
+        raise HTTPException(403, "Смена не найдена или уже закрыта")
     s.end_time, s.status = now_utc(), "closed"
     hours = max(0.0, (s.end_time - s.start_time).total_seconds() / 3600.0)
     s.income = round(hours * get_rate_for_role(db, s.shift_role), 2)
+    saved = save_obj(db, s)
+    
+    if p := db.get(PVZ, s.pvz_id):
+        other_active_exists = db.scalar(select(Shift.id).where(Shift.pvz_id == p.id, Shift.status == "active", Shift.id != s.id).limit(1))
+        p.has_active_shift = bool(other_active_exists)
+        broadcast_pvz_shift_status(p.id, p.has_active_shift)
+        
+    broadcast_data_update("leaderboard_updated")
+    return saved
+
+@router.post("/shift/force-close/{shift_id}", response_model=ShiftOut)
+def force_close_shift(shift_id: int, bg_tasks: BackgroundTasks, u: User = Depends(get_manager_user), db: Session = Depends(get_db)):
+    s = get_or_404(db, Shift, shift_id)
+    if s.status == "closed":
+        raise HTTPException(400, "Смена закрыта")
+    s.end_time = now_utc()
+    s.status, s.rating = "forced_closed", 0.0
+    hours = max(0.0, (s.end_time - s.start_time).total_seconds() / 3600.0)
+    s.income = round(hours * get_rate_for_role(db, s.shift_role), 2)
+    
+    if p := db.get(PVZ, s.pvz_id):
+        other_active_exists = db.scalar(select(Shift.id).where(Shift.pvz_id == p.id, Shift.status == "active", Shift.id != s.id).limit(1))
+        p.has_active_shift = bool(other_active_exists)
+        broadcast_pvz_shift_status(p.id, p.has_active_shift)
+        
+    add_notification(db, bg_tasks, s.user_id, "Смена закрыта принудительно", f"Ваша смена на ПВЗ «{s.pvz_name}» была закрыта.", "error")
     saved = save_obj(db, s)
     broadcast_data_update("leaderboard_updated")
     return saved
 
 @router.get("/shift/active")
-def get_active_shifts(u = Depends(get_current_user), db: Session = Depends(get_db)):
-    return db.scalars(select(Shift).where(Shift.status == "active")).all()
+def get_active_shifts(u: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    return db.scalars(select(Shift).where(Shift.status == "active").order_by(Shift.start_time.desc())).all()
+
+@router.get("/shift/active/{pvz_id}")
+def get_active_shift_for_pvz(pvz_id: int, u: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    s = db.scalar(select(Shift).where(Shift.pvz_id == pvz_id, Shift.user_id == u.id, Shift.status == "active").order_by(Shift.start_time.desc()))
+    return {"active": bool(s), "shift": s}
+
+# --- ЛИДЕРБОРД / ТОП СОТРУДНИКОВ ---
+
+@router.get("/shift/leaderboard")
+def get_leaderboard(
+    year: int | None = None,
+    quarter: int | None = None,
+    role: Literal["main_employee", "additional_employee"] = "main_employee",
+    u: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    now = datetime.now(timezone.utc)
+    cur_year = year or now.year
+    cur_quarter = quarter or ((now.month - 1) // 3 + 1)
+
+    start_date = datetime(cur_year, (cur_quarter - 1) * 3 + 1, 1, tzinfo=timezone.utc)
+    if cur_quarter == 4:
+        end_date = datetime(cur_year + 1, 1, 1, tzinfo=timezone.utc)
+    else:
+        end_date = datetime(cur_year, cur_quarter * 3 + 1, 1, tzinfo=timezone.utc)
+
+    season_key = f"{cur_year}-Q{cur_quarter}-{role}"
+
+    query = text("""
+        SELECT 
+            u.id, 
+            u.full_name, 
+            u.login, 
+            u.avatar_path,
+            COALESCE(SUM(CASE WHEN s.status IN ('closed', 'forced_closed') THEN 1 ELSE 0 END), 0) as total_count
+        FROM users u
+        LEFT JOIN shifts s ON u.id = s.user_id AND s.shift_role = :role AND s.start_time >= :start_date AND s.start_time < :end_date
+        WHERE u.is_active = true
+        GROUP BY u.id
+        ORDER BY total_count DESC, u.id ASC
+    """)
+    result = db.execute(query, {"role": role, "start_date": start_date, "end_date": end_date}).fetchall()
+    
+    leaderboard_list = []
+    for idx, row in enumerate(result):
+        leaderboard_list.append({
+            "id": row.id,
+            "full_name": row.full_name or row.login,
+            "login": row.login,
+            "avatar_url": file_url(row.avatar_path) if row.avatar_path else None,
+            "total_count": int(row.total_count),
+            "rank": idx + 1
+        })
+    
+    my_entry = next((item for item in leaderboard_list if item["id"] == u.id), None)
+
+    prizes = db.scalars(select(SeasonalPrize).where(SeasonalPrize.season == season_key)).all()
+    prizes_map = {p.rank: {"amount": p.amount, "congratulations": p.congratulations, "user_id": p.user_id} for p in prizes}
+
+    return {"leaderboard": leaderboard_list, "me": my_entry, "prizes": prizes_map}
+
+# --- РУЧНЫЕ СМЕНЫ И УДАЛЕНИЕ ---
+
+@router.post("/shifts/manual", response_model=ShiftOut)
+def unified_manual_shift(
+    data: ManualShiftRequest, 
+    bg_tasks: BackgroundTasks, 
+    u: User = Depends(get_manager_user), 
+    db: Session = Depends(get_db)
+):
+    user, pvz = get_or_404(db, User, data.user_id), get_or_404(db, PVZ, data.pvz_id)
+    if u.role == "manager" and pvz.manager_user_id != u.id:
+        raise HTTPException(403, "Не ваш ПВЗ")
+    
+    s = Shift(
+        user_id=user.id, 
+        user_full_name=user.full_name or user.login, 
+        pvz_id=pvz.id, 
+        pvz_name=pvz.name, 
+        shift_role=data.shift_role, 
+        start_time=data.start_time, 
+        end_time=data.end_time, 
+        status="closed", 
+        income=data.income, 
+        box_count=0, 
+        is_manual=True
+    )
+    db.add(s)
+    db.commit()
+    db.refresh(s)
+    
+    add_notification(
+        db, bg_tasks, user.id, "Добавлена ручная смена",
+        f"Вам была добавлена смена на ПВЗ «{pvz.name}». Начислено: {data.income} руб.",
+        "success"
+    )
+    broadcast_data_update("leaderboard_updated")
+    return s
+
+@router.delete("/shifts/{s_id}")
+def unified_delete_shift(
+    s_id: int, 
+    bg_tasks: BackgroundTasks, 
+    u: User = Depends(get_manager_user), 
+    db: Session = Depends(get_db)
+):
+    s = get_or_404(db, Shift, s_id)
+    if u.role == "manager":
+        pvz = db.get(PVZ, s.pvz_id)
+        if not pvz or pvz.manager_user_id != u.id:
+            raise HTTPException(403, "Вы можете удалять смены только своих сотрудников")
+    add_notification(db, bg_tasks, s.user_id, "Смена удалена", f"Смена на ПВЗ «{s.pvz_name}» удалена.", "error")
+    db.delete(s)
+    db.commit()
+    broadcast_data_update("leaderboard_updated")
+    return {"success": True}
+
+# --- СТАВКИ СМЕН ---
+
+@router.get("/shift/rates")
+def get_shift_rates(u: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    return {
+        "main_employee": get_rate_for_role(db, "main_employee"),
+        "additional_employee": get_rate_for_role(db, "additional_employee")
+    }
+
+@router.put("/admin/shift-rates")
+def update_shift_rates(data: UpdateShiftRatesRequest, db: Session = Depends(get_db), adm: str = Depends(get_current_admin)):
+    for role, rate in [("main_employee", data.main_employee), ("additional_employee", data.additional_employee)]:
+        rate_obj = db.scalar(select(ShiftRate).where(ShiftRate.role == role))
+        if rate_obj:
+            rate_obj.rate = rate
+        else:
+            db.add(ShiftRate(role=role, rate=rate))
+    db.commit()
+    return {"status": "success", "main_employee": data.main_employee, "additional_employee": data.additional_employee}
