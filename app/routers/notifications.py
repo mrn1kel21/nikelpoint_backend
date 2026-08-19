@@ -3,6 +3,8 @@ from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect, status, 
 from sqlalchemy import select, delete, update
 from sqlalchemy.orm import Session
 
+from datetime import datetime, timedelta, timezone
+
 from app.core.database import get_db, get_or_404
 from app.core.security import get_current_user, get_manager_user, verify_ws_token
 from app.models.common import Notification, UserPushSubscription
@@ -18,22 +20,44 @@ def get_notifications(u = Depends(get_current_user), db: Session = Depends(get_d
 
 @router.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket, token: str | None = Query(None)):
+    # 1. Принимаем WebSocket-соединение СРАЗУ, чтобы браузер не рвал связь
+    await websocket.accept()
+
     if not token:
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
         return
+
+    # 2. Проверяем токен
     try:
         user_id = verify_ws_token(token)
-    except Exception:
+    except Exception as err:
+        print(f"[WS-AUTH-ERROR] Ошибка авторизации WebSocket: {err}")
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
         return
 
-    await manager.connect(websocket, user_id)
+    # 3. Добавляем в список активных подключений
+    if user_id not in manager.active_connections:
+        manager.active_connections[user_id] = []
+    manager.active_connections[user_id].append(websocket)
+
+    # Приветственное сообщение
+    welcome_msg = WSMessage(
+        type="system",
+        event="welcome",
+        data={"message": f"Connected successfully as user {user_id}", "user_id": user_id},
+        timestamp=datetime.now(timezone.utc).isoformat()
+    )
+    await websocket.send_json(welcome_msg.model_dump())
+
+    # 4. Слушаем входящие ping-сообщения
     try:
         while True:
             data = await websocket.receive_text()
-            if data.strip().lower() == "ping":
+            if data.strip().lower() == "ping" or "ping" in data:
                 await websocket.send_json({"type": "system", "event": "pong"})
     except WebSocketDisconnect:
+        manager.disconnect(websocket, user_id)
+    except Exception:
         manager.disconnect(websocket, user_id)
 
 @router.post("/broadcast")
