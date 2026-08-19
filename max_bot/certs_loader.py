@@ -1,5 +1,5 @@
-# File: max_bot/certs_loader.py
 import os
+import tempfile
 import certifi
 from pathlib import Path
 
@@ -16,7 +16,10 @@ def init_russian_certs():
     sub_ca = certs_dir / "russian_trusted_sub_ca_pem.crt"
     
     if root_ca.exists() or sub_ca.exists():
-        combined_pem = Path("/tmp/combined_ca_certs.pem")
+        # Использование системной временной папки (кроссплатформенно: Windows и Linux/Render)
+        temp_dir = Path(tempfile.gettempdir())
+        temp_dir.mkdir(parents=True, exist_ok=True)
+        combined_pem = temp_dir / "combined_ca_certs.pem"
         
         try:
             # Читаем стандартные доверенные сертификаты Python

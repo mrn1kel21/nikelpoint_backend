@@ -1,0 +1,124 @@
+import re
+from typing import Literal, List
+from fastapi import APIRouter, Depends, HTTPException, File, UploadFile, BackgroundTasks
+from sqlalchemy import select, text
+from sqlalchemy.orm import Session
+
+from app.core.database import get_db, save_obj, get_or_404
+from app.core.security import get_current_user, get_manager_user, get_current_admin
+from app.models.user import User
+from app.models.shift import Shift
+from app.models.pvz import PVZ
+from app.models.common import SeasonalPrize
+from app.schemas.user import UserOut, UpdateProfileRequest, UpdateUserRoleRequest, SeasonalPrizeOut
+from app.schemas.pvz import UpdateSelectedPvz, AssignEmployeeRequest
+from app.services.telegram import upload_avatar_to_telegram, delete_telegram_message, file_url
+from app.services.push import add_notification
+
+router = APIRouter(tags=["Users"])
+
+def fetch_users_with_stats(db: Session, users: List[User]) -> List[UserOut]:
+    """Формирует полный UserOut со статистикой смен и сезонных премий."""
+    if not users:
+        return []
+    user_ids = [u.id for u in users]
+    
+    main_counts = dict(db.execute(
+        select(Shift.user_id, text("count(*)")).where(
+            Shift.user_id.in_(user_ids), Shift.shift_role == "main_employee", Shift.status.in_(["closed", "forced_closed"])
+        ).group_by(Shift.user_id)
+    ).all())
+    
+    add_counts = dict(db.execute(
+        select(Shift.user_id, text("count(*)")).where(
+            Shift.user_id.in_(user_ids), Shift.shift_role == "additional_employee", Shift.status.in_(["closed", "forced_closed"])
+        ).group_by(Shift.user_id)
+    ).all())
+    
+    active_shift_user_ids = set(db.scalars(select(Shift.user_id).where(Shift.user_id.in_(user_ids), Shift.status == "active")).all())
+
+    prizes = db.scalars(
+        select(SeasonalPrize).where(
+            SeasonalPrize.user_id.in_(user_ids), SeasonalPrize.rank > 0, SeasonalPrize.season != "Премия"
+        ).order_by(SeasonalPrize.created_at.desc())
+    ).all()
+    
+    prizes_map = {}
+    for p in prizes:
+        p_out = SeasonalPrizeOut(id=p.id, season=p.season, rank=p.rank, amount=p.amount, congratulations=p.congratulations, created_at=p.created_at)
+        prizes_map.setdefault(p.user_id, []).append(p_out)
+    
+    out_list = []
+    for u in users:
+        dump = {c.name: getattr(u, c.name) for c in User.__table__.columns}
+        dump.update({
+            "passport_url": file_url(u.passport_path),
+            "registration_url": file_url(u.registration_path),
+            "inn_url": file_url(u.inn_path),
+            "snils_url": file_url(u.snils_path),
+            "avatar_url": file_url(u.avatar_path),
+            "avatar_path": u.avatar_path,
+            "main_shifts_count": main_counts.get(u.id, 0),
+            "additional_shifts_count": add_counts.get(u.id, 0),
+            "has_active_shift": u.id in active_shift_user_ids,
+            "seasonal_prizes": prizes_map.get(u.id, [])
+        })
+        out_list.append(UserOut(**dump))
+    return out_list
+
+@router.get("/auth/me", response_model=UserOut)
+def auth_me(u: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    return fetch_users_with_stats(db, [u])[0]
+
+@router.put("/auth/profile", response_model=UserOut)
+def update_profile(data: UpdateProfileRequest, u: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    for k, v in data.model_dump().items(): setattr(u, k, v)
+    save_obj(db, u)
+    return fetch_users_with_stats(db, [u])[0]
+
+@router.post("/auth/avatar", response_model=UserOut)
+async def upload_avatar(file: UploadFile = File(...), u: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    caption = f"👤 Аватар пользователя\n🆔 ID: {u.id}\n📋 ФИО: {u.full_name or u.login}"
+    file_id, msg_id = await upload_avatar_to_telegram(file, caption)
+    if u.avatar_message_id: await delete_telegram_message(u.avatar_message_id)
+    u.avatar_path, u.avatar_message_id = file_id, msg_id
+    db.commit()
+    return fetch_users_with_stats(db, [u])[0]
+
+@router.delete("/auth/avatar", response_model=UserOut)
+async def delete_avatar(u: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    if u.avatar_message_id: await delete_telegram_message(u.avatar_message_id)
+    u.avatar_path, u.avatar_message_id = None, None
+    db.commit()
+    return fetch_users_with_stats(db, [u])[0]
+
+@router.put("/users/me/selected-pvz", response_model=UserOut)
+def update_selected_pvz(req: UpdateSelectedPvz, u: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    if req.pvz_id:
+        p_obj = get_or_404(db, PVZ, req.pvz_id)
+        if p_obj.timezone: u.timezone = p_obj.timezone
+    u.selected_pvz_id = req.pvz_id
+    db.commit()
+    return fetch_users_with_stats(db, [u])[0]
+
+@router.get("/users", response_model=list[UserOut])
+def get_unified_users(
+    scope: Literal["managed", "all"] = "managed",
+    u: User = Depends(get_manager_user),
+    db: Session = Depends(get_db)
+):
+    stmt = select(User).where(User.is_active)
+    if scope == "managed" and u.role == "manager":
+        ids = db.scalars(select(PVZ.id).where(PVZ.is_active, PVZ.manager_user_id == u.id)).all()
+        if not ids: return []
+        stmt = stmt.where(User.assigned_pvz_ids.overlap(list(ids)))
+    users = db.scalars(stmt).all()
+    return fetch_users_with_stats(db, users)
+
+@router.put("/admin/update_role")
+def admin_update_role(data: UpdateUserRoleRequest, bg_tasks: BackgroundTasks, db: Session = Depends(get_db), adm: str = Depends(get_current_admin)):
+    u = get_or_404(db, User, data.user_id)
+    u.role = data.role
+    add_notification(db, bg_tasks, u.id, "Изменение должности", f"Ваша должность изменена на: {data.role}.", "info")
+    db.commit()
+    return {"success": True, "role": u.role}
