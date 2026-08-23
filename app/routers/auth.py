@@ -1,3 +1,4 @@
+import asyncio
 import os
 import re
 import uuid
@@ -22,7 +23,8 @@ from app.core.security import (
     decode_token, get_current_user, tg_guard, now_utc
 )
 from app.models.user import User, RefreshToken, PasswordResetToken, MaxAuthSession, UserBiometric
-from app.models.shift import Shift, StandaloneFine
+from app.models.shift import Shift
+from app.models.common import StandaloneFine  # 👈 ИСПРАВЛЕННЫЙ ИМПОРТ
 from app.schemas.auth import (
     TokenResponse, LoginRequest, AdminLoginRequest, VerifyPinRequest, SetPinCodeRequest,
     SendPinResetCodeRequest, ResetPinCodeRequest, SendCodeRequest, VerifyCodeRequest,
@@ -255,7 +257,7 @@ async def max_webhook(request: Request):
                 asyncio.create_task(process_callback(update.get("callback") or update, update.get("message", {}).get("body", {}).get("mid")))
             elif "message" in update or u_type == "message_created":
                 asyncio.create_task(process_message(update.get("message") or update))
-    except Exception as e: pass
+    except Exception: pass
     return {"status": "ok"}
 
 @router.post("/auth/max-link")

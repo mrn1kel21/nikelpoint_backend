@@ -5,8 +5,11 @@ from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from app.core.database import SessionLocal
+from app.core.config import SHIFT_KEYS
 from app.models.pvz import PVZ
 from app.models.shift import Shift, ShiftRate
+from app.models.common import StandaloneFine, SeasonalPrize
+from app.schemas.shift import ShiftStats
 from app.services.push import add_notification
 
 def get_tz_offset_hours(tz_name: str | None) -> int:
@@ -69,6 +72,91 @@ def get_rate_for_role(db: Session, role: str | None) -> int:
     role = role or "main_employee"
     rate_obj = db.scalar(select(ShiftRate).where(ShiftRate.role == role))
     return rate_obj.rate if rate_obj else 0
+
+def shift_stats(obj) -> dict:
+    return {k: getattr(obj, k, 0) for k in SHIFT_KEYS}
+
+def _format_prize_history(p: SeasonalPrize, db: Session | None = None) -> dict:
+    is_seasonal = bool(p.rank and p.rank > 0 and p.season and p.season != "Премия")
+    return {
+        "id": f"prize-{p.id}",
+        "item_type": "prize",
+        "user_id": p.user_id,
+        "userName": p.user_full_name,
+        "amount": p.amount,
+        "congratulations": p.congratulations,
+        "season": p.season if is_seasonal else "Премия",
+        "rank": p.rank if is_seasonal else 0,
+        "is_seasonal": is_seasonal,
+        "date": p.created_at.strftime("%d.%m.%Y") if p.created_at else "",
+        "start": p.created_at.strftime("%H:%M") if p.created_at else "",
+        "created_at": p.created_at.isoformat() if p.created_at else None,
+        "sortDate": p.created_at.isoformat() if p.created_at else None,
+        "status": "closed",
+        "pvz": "Сезонная премия" if is_seasonal else "Премия"
+    }
+
+def _format_history(item: Shift | StandaloneFine, is_shift: bool, db: Session | None = None) -> dict:
+    start_time_raw = item.start_time if is_shift else item.created_at
+    end_time_raw = getattr(item, "end_time", None)
+    
+    def format_iso(dt: datetime | None) -> str | None:
+        if not dt:
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.isoformat()
+
+    shift_date_str = None
+    shift_pvz_name = None
+    shift_start_time_iso = None
+    shift_fines_list = []
+    
+    if not is_shift and db and getattr(item, "shift_id", None):
+        shift = db.get(Shift, item.shift_id)
+        if shift:
+            shift_start_time_iso = format_iso(shift.start_time)
+            shift_date_str = shift.start_time.strftime("%d.%m.%Y") if shift.start_time else None
+            shift_pvz_name = shift.pvz_name
+    elif is_shift and db:
+        sf_list = db.scalars(select(StandaloneFine).where(StandaloneFine.shift_id == item.id)).all()
+        shift_fines_list = [
+            {
+                "id": f.id, 
+                "amount": f.amount, 
+                "reason": f.reason, 
+                "created_at": format_iso(f.created_at)
+            }
+            for f in sf_list
+        ]
+
+    base = {
+        "id": f"{'shift' if is_shift else 'fine'}-{item.id}", 
+        "item_type": "shift" if is_shift else "fine",
+        "user_id": item.user_id,
+        "pvz": getattr(item, "pvz_name", "Штраф (Вне смены)"), 
+        "date": start_time_raw.strftime("%d.%m.%Y") if start_time_raw else "", 
+        "start": start_time_raw.strftime("%H:%M") if start_time_raw else "", 
+        "end": end_time_raw.strftime("%H:%M") if end_time_raw else None,
+        "start_time": format_iso(start_time_raw),
+        "end_time": format_iso(end_time_raw),
+        "created_at": format_iso(item.created_at) if hasattr(item, "created_at") else format_iso(start_time_raw),
+        "income": getattr(item, "income", 0), 
+        "userName": item.user_full_name,
+        "status": getattr(item, "status", "closed"), 
+        "is_forced": False,
+        "shift_role": getattr(item, "shift_role", None), 
+        "rating": getattr(item, "rating", None),
+        "fine_amount": getattr(item, "fine_amount", getattr(item, "amount", 0)), 
+        "fine_reason": getattr(item, "fine_reason", getattr(item, "reason", "")),
+        "is_manual": getattr(item, "is_manual", False) if is_shift else False,
+        "shift_id": getattr(item, "shift_id", None),
+        "shift_date": shift_date_str,
+        "shift_pvz": shift_pvz_name,
+        "shift_start_time": shift_start_time_iso,
+        "fines": shift_fines_list
+    }
+    return {**base, **(shift_stats(item) if is_shift else ShiftStats().model_dump())}
 
 async def auto_close_expired_shifts():
     db = SessionLocal()

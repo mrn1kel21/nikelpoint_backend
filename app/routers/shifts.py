@@ -5,33 +5,117 @@ from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db, save_obj, get_or_404
-from app.core.security import get_current_user, get_manager_user, get_current_admin, now_utc
+from app.core.security import get_current_user, get_manager_user, get_current_admin, now_utc, ensure_utc
 from app.models.shift import Shift, ShiftRate
 from app.models.pvz import PVZ
 from app.models.user import User
-from app.models.common import SeasonalPrize
+from app.models.common import StandaloneFine, SeasonalPrize
 from app.schemas.shift import ShiftOut, ShiftOpenRequest, ShiftCloseRequest, ManualShiftRequest, UpdateShiftRatesRequest
 from app.services.push import add_notification
 from app.services.websocket import broadcast_pvz_shift_status, broadcast_data_update
-from app.services.shift_tasks import get_rate_for_role
+from app.services.shift_tasks import get_rate_for_role, _format_history, _format_prize_history
 from app.services.telegram import file_url
 
 router = APIRouter(tags=["Shifts"])
 
-# --- УНИВЕРСАЛЬНЫЙ СПИСОК СМЕН ---
+# --- УНИВЕРСАЛЬНЫЙ СПИСОК СМЕН И ИСТОРИИ ---
 
 @router.get("/shifts")
 def get_unified_shifts(
     scope: Literal["my", "managed", "all"] = "my",
+    sort_by: str = "created_at",
+    order: Literal["asc", "desc"] = "desc",
     u: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
+    if u.role == "admin" and scope == "my":
+        scope = "all"
+
+    reverse = (order == "desc")
+
     if scope == "my":
-        return db.scalars(select(Shift).where(Shift.user_id == u.id).order_by(Shift.start_time.desc())).all()
-    elif scope in ("managed", "all"):
+        shifts = db.scalars(select(Shift).where(Shift.user_id == u.id)).all()
+        fines = db.scalars(select(StandaloneFine).where(StandaloneFine.user_id == u.id)).all()
+        prizes = db.scalars(select(SeasonalPrize).where(SeasonalPrize.user_id == u.id)).all()
+        
+        items = []
+        for s in shifts:
+            items.append((_format_history(s, True, db), s.start_time))
+        for f in fines:
+            items.append((_format_history(f, False, db), f.created_at))
+        for p in prizes:
+            items.append((_format_prize_history(p, db), p.created_at))
+            
+        def key_fn(x):
+            dct, dt = x
+            if sort_by in ("income", "calculated_salary"):
+                return float(dct.get("income", 0) or dct.get("amount", 0) or 0)
+            elif sort_by in ("fine_amount", "amount"):
+                return float(dct.get("fine_amount", 0) or dct.get("amount", 0) or 0)
+            elif sort_by in ("pvz", "pvz_name"):
+                return str(dct.get("pvz", "") or "")
+            elif sort_by in ("user", "userName", "user_full_name"):
+                return str(dct.get("userName", "") or "")
+            return dt or datetime.min.replace(tzinfo=timezone.utc)
+            
+        return [x[0] for x in sorted(items, key=key_fn, reverse=reverse)]
+
+    elif scope == "managed":
         if u.role not in ("manager", "owner", "admin"):
             raise HTTPException(403, "Доступ запрещен")
-        return db.scalars(select(Shift).order_by(Shift.start_time.desc())).all()
+        stmt = select(Shift)
+        if u.role == "manager":
+            ids = db.scalars(select(PVZ.id).where(PVZ.is_active, PVZ.manager_user_id == u.id)).all()
+            uids_set = {u.id}
+            if ids:
+                uids = db.scalars(select(User.id).where(User.is_active, User.assigned_pvz_ids.overlap(list(ids)))).all()
+                uids_set.update(uids)
+            stmt = stmt.where(Shift.user_id.in_(list(uids_set)))
+            
+        sort_col_map = {
+            "id": Shift.id,
+            "created_at": Shift.created_at,
+            "start_time": Shift.start_time,
+            "date": Shift.start_time,
+            "end_time": Shift.end_time,
+            "income": Shift.income,
+            "box_count": Shift.box_count,
+            "fine_amount": Shift.fine_amount,
+            "pvz": Shift.pvz_name,
+            "pvz_name": Shift.pvz_name,
+            "user": Shift.user_full_name,
+            "userName": Shift.user_full_name,
+            "user_full_name": Shift.user_full_name,
+        }
+        col = sort_col_map.get(sort_by, Shift.id)
+        stmt = stmt.order_by(col.desc() if order == "desc" else col.asc())
+        return db.scalars(stmt).all()
+
+    elif scope == "all":
+        if u.role not in ("owner", "admin"):
+            raise HTTPException(403, "Доступ только для администраторов")
+        shifts = db.scalars(select(Shift)).all()
+        
+        out = []
+        for s in shifts:
+            out.append({
+                **_format_history(s, True, db),
+                "total_hours": round(((ensure_utc(s.end_time) or now_utc()) - ensure_utc(s.start_time)).total_seconds()/3600, 2) if s.start_time else 0,
+                "calculated_salary": s.income
+            })
+            
+        def key_fn(x):
+            if sort_by in ("income", "calculated_salary"):
+                return float(x.get("income", 0) or x.get("amount", 0) or 0)
+            elif sort_by in ("fine_amount", "amount"):
+                return float(x.get("fine_amount", 0) or x.get("amount", 0) or 0)
+            elif sort_by in ("pvz", "pvz_name"):
+                return str(x.get("pvz", "") or "")
+            elif sort_by in ("user", "userName", "user_full_name"):
+                return str(x.get("userName", "") or "")
+            return x.get("created_at") or ""
+            
+        return sorted(out, key=key_fn, reverse=reverse)
 
 # --- СМЕНЫ ПВЗ ---
 
