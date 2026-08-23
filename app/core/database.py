@@ -1,6 +1,6 @@
 from typing import Generator, Any
 from fastapi import HTTPException
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.orm import DeclarativeBase, sessionmaker, Session
 from app.core.config import DATABASE_URL, CONNECT_ARGS
 
@@ -30,3 +30,36 @@ def get_or_404(db: Session, model: Any, obj_id: int, msg: str = "Объект н
     if not (obj := db.get(model, obj_id)):
         raise HTTPException(status_code=404, detail=msg)
     return obj
+
+def check_and_add_application_columns():
+    """Авто-миграция: добавляет отсутствующие столбцы в таблицу users при запуске."""
+    try:
+        inspector = inspect(engine)
+        columns_users = [col["name"] for col in inspector.get_columns("users")]
+        if columns_users:
+            if "vk_id" not in columns_users:
+                with engine.begin() as conn:
+                    conn.execute(text("ALTER TABLE users ADD COLUMN vk_id VARCHAR(64) UNIQUE"))
+            if "timezone" not in columns_users:
+                with engine.begin() as conn:
+                    conn.execute(text("ALTER TABLE users ADD COLUMN timezone VARCHAR(64) DEFAULT 'Europe/Moscow'"))
+            if "avatar_path" not in columns_users:
+                with engine.begin() as conn:
+                    conn.execute(text("ALTER TABLE users ADD COLUMN avatar_path TEXT"))
+            if "avatar_message_id" not in columns_users:
+                with engine.begin() as conn:
+                    conn.execute(text("ALTER TABLE users ADD COLUMN avatar_message_id INTEGER"))
+            if "yandex_id" not in columns_users:
+                with engine.begin() as conn:
+                    conn.execute(text("ALTER TABLE users ADD COLUMN yandex_id VARCHAR(64) UNIQUE"))
+            if "max_id" not in columns_users:
+                with engine.begin() as conn:
+                    conn.execute(text("ALTER TABLE users ADD COLUMN max_id VARCHAR(64) UNIQUE"))
+            if "max_token" not in columns_users:
+                with engine.begin() as conn:
+                    conn.execute(text("ALTER TABLE users ADD COLUMN max_token VARCHAR(64)"))
+            if "pin_code_hash" not in columns_users:
+                with engine.begin() as conn:
+                    conn.execute(text("ALTER TABLE users ADD COLUMN pin_code_hash VARCHAR(255)"))
+    except Exception as e:
+        print(f"[MIGRATION-ERROR] Ошибка при проверке схемы базы данных: {e}")

@@ -49,7 +49,7 @@ def decode_token(token: str) -> dict:
     try:
         return jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
     except JWTError:
-        raise HTTPException(status_code=401, detail="Недействительный маркер авторизации")
+        raise HTTPException(status_code=401, detail="Invalid token")
 
 def verify_ws_token(token: str) -> int:
     try:
@@ -68,14 +68,14 @@ def verify_ws_token(token: str) -> int:
 
 def tg_guard(x_bot_key: str):
     if INTERNAL_BOT_KEY and x_bot_key != INTERNAL_BOT_KEY:
-        raise HTTPException(status_code=403, detail="Неверный секретный ключ бота")
+        raise HTTPException(status_code=403, detail="Forbidden: Invalid bot key")
 
-# --- ЗАВИСИМОСТИ FASTAPI (DEPENDENCIES) ---
+# --- ЗАВИСИМОСТИ FASTAPI ---
 def get_current_user(
     creds: HTTPAuthorizationCredentials = Depends(security), 
     db: Session = Depends(get_db)
 ):
-    from app.models.user import User  # Импорт здесь исключает круговые зависимости
+    from app.models.user import User
 
     payload = decode_token(creds.credentials)
     if payload.get("role") == "admin":
@@ -90,11 +90,11 @@ def get_current_user(
         )
     try:
         sub_id = int(payload.get("sub", 0))
-        user = get_or_404(db, User, sub_id, "Пользователь не найден")
+        user = get_or_404(db, User, sub_id, "User not found")
     except (ValueError, TypeError):
-        raise HTTPException(status_code=401, detail="Неверный формат токена")
+        raise HTTPException(status_code=401, detail="Invalid token sub")
 
-    # Сброс выбранного ПВЗ по истечении срока
+    # Сброс выбранного ПВЗ по истечении 12 часов
     if user.selected_pvz_expires_at and now_utc() > ensure_utc(user.selected_pvz_expires_at):
         user.selected_pvz_id = user.selected_pvz_expires_at = None
         db.commit()
@@ -104,7 +104,7 @@ def get_current_user(
 def require_roles(roles: set[str]):
     def checker(u = Depends(get_current_user)):
         if u.role not in roles:
-            raise HTTPException(status_code=403, detail="Доступ запрещен для вашей роли")
+            raise HTTPException(status_code=403, detail="Доступ запрещен")
         return u
     return checker
 
@@ -114,4 +114,4 @@ def get_current_admin(creds: HTTPAuthorizationCredentials = Depends(security)) -
     payload = decode_token(creds.credentials)
     if payload.get("role") == "admin" and str(payload.get("sub")) == ADMIN_USERNAME:
         return ADMIN_USERNAME
-    raise HTTPException(status_code=403, detail="Требуются права администратора")
+    raise HTTPException(status_code=403, detail="Forbidden")

@@ -5,15 +5,19 @@ from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db, save_obj, get_or_404
-from app.core.security import get_current_user, get_manager_user, get_current_admin
+from app.core.security import get_current_user, get_manager_user, get_current_admin, now_utc
 from app.models.user import User
 from app.models.shift import Shift
 from app.models.pvz import PVZ
 from app.models.common import SeasonalPrize
-from app.schemas.user import UserOut, UpdateProfileRequest, UpdateUserRoleRequest, SeasonalPrizeOut
+from app.schemas.user import (
+    UserOut, UpdateProfileRequest, UpdateUserRoleRequest, SeasonalPrizeOut,
+    UpdateLiteModeRequest, UpdateMenuPreferenceRequest, UpdateTimezoneRequest
+)
 from app.schemas.pvz import UpdateSelectedPvz, AssignEmployeeRequest
 from app.services.telegram import upload_avatar_to_telegram, delete_telegram_message, file_url
 from app.services.push import add_notification
+from app.core.config import validate_file
 
 router = APIRouter(tags=["Users"])
 
@@ -61,10 +65,27 @@ def fetch_users_with_stats(db: Session, users: List[User]) -> List[UserOut]:
             "main_shifts_count": main_counts.get(u.id, 0),
             "additional_shifts_count": add_counts.get(u.id, 0),
             "has_active_shift": u.id in active_shift_user_ids,
+            "has_pin_code": bool(u.pin_code_hash),
             "seasonal_prizes": prizes_map.get(u.id, [])
         })
         out_list.append(UserOut(**dump))
     return out_list
+
+def _assign_emp_logic(data: AssignEmployeeRequest, db: Session, bg_tasks: BackgroundTasks | None = None, manager_id: int | None = None):
+    pvz = get_or_404(db, PVZ, data.pvz_id, "ПВЗ не найден")
+    if manager_id and pvz.manager_user_id != manager_id: raise HTTPException(403, "Не ваш ПВЗ")
+    if not (emp := db.scalar(select(User).where(User.full_name == data.full_name, User.phone == data.phone))):
+        raise HTTPException(404, "Сотрудник не найден")
+    if data.pvz_id not in emp.assigned_pvz_ids: 
+        emp.assigned_pvz_ids = emp.assigned_pvz_ids + [data.pvz_id]
+        
+    add_notification(
+        db, bg_tasks, emp.id, "Новое назначение на ПВЗ",
+        f"Вы были успешно прикреплены к ПВЗ «{pvz.name}».",
+        "success"
+    )
+    db.commit()
+    return {"status": "success"}
 
 @router.get("/auth/me", response_model=UserOut)
 def auth_me(u: User = Depends(get_current_user), db: Session = Depends(get_db)):
@@ -78,6 +99,7 @@ def update_profile(data: UpdateProfileRequest, u: User = Depends(get_current_use
 
 @router.post("/auth/avatar", response_model=UserOut)
 async def upload_avatar(file: UploadFile = File(...), u: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    await validate_file(file)
     caption = f"👤 Аватар пользователя\n🆔 ID: {u.id}\n📋 ФИО: {u.full_name or u.login}"
     file_id, msg_id = await upload_avatar_to_telegram(file, caption)
     if u.avatar_message_id: await delete_telegram_message(u.avatar_message_id)
@@ -97,9 +119,27 @@ def update_selected_pvz(req: UpdateSelectedPvz, u: User = Depends(get_current_us
     if req.pvz_id:
         p_obj = get_or_404(db, PVZ, req.pvz_id)
         if p_obj.timezone: u.timezone = p_obj.timezone
-    u.selected_pvz_id = req.pvz_id
+    u.selected_pvz_id, u.selected_pvz_expires_at = (req.pvz_id, now_utc() + timedelta(hours=12)) if req.pvz_id else (None, None)
     db.commit()
     return fetch_users_with_stats(db, [u])[0]
+
+@router.put("/users/me/lite-mode", response_model=UserOut)
+def update_lite_mode(data: UpdateLiteModeRequest, u: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    u.lite_mode = data.lite_mode
+    db.commit()
+    return fetch_users_with_stats(db, [u])[0]
+
+@router.put("/users/me/menu-preference", response_model=UserOut)
+def update_menu_preference(data: UpdateMenuPreferenceRequest, u: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    u.use_bottom_menu = data.use_bottom_menu
+    db.commit()
+    return fetch_users_with_stats(db, [u])[0]
+
+@router.put("/users/me/timezone")
+def update_user_timezone(data: UpdateTimezoneRequest, u: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    u.timezone = data.timezone
+    db.commit()
+    return {"status": "success", "timezone": u.timezone}
 
 @router.get("/users", response_model=list[UserOut])
 def get_unified_users(
@@ -122,3 +162,24 @@ def admin_update_role(data: UpdateUserRoleRequest, bg_tasks: BackgroundTasks, db
     add_notification(db, bg_tasks, u.id, "Изменение должности", f"Ваша должность изменена на: {data.role}.", "info")
     db.commit()
     return {"success": True, "role": u.role}
+
+@router.post("/admin/assign_employee")
+def admin_assign_employee(data: AssignEmployeeRequest, bg_tasks: BackgroundTasks, db: Session = Depends(get_db), adm: str = Depends(get_current_admin)): 
+    return _assign_emp_logic(data, db, bg_tasks)
+
+@router.post("/manager/assign_employee")
+def mgr_assign_employee(data: AssignEmployeeRequest, bg_tasks: BackgroundTasks, db: Session = Depends(get_db), u: User = Depends(get_manager_user)): 
+    return _assign_emp_logic(data, db, bg_tasks, u.id if u.role == "manager" else None)
+
+@router.delete("/manager/remove_employee_access/{u_id}/{p_id}")
+def mgr_rem_emp_access(u_id: int, p_id: int, bg_tasks: BackgroundTasks, db: Session = Depends(get_db), u: User = Depends(get_manager_user)):
+    emp, pvz = get_or_404(db, User, u_id), get_or_404(db, PVZ, p_id)
+    if u.role == "manager" and pvz.manager_user_id != u.id: raise HTTPException(403, "Вы не руководитель")
+    
+    if p_id in (emp.assigned_pvz_ids or []):
+        emp.assigned_pvz_ids = [p for p in (emp.assigned_pvz_ids or []) if p != p_id]
+        if emp.selected_pvz_id == p_id: emp.selected_pvz_id, emp.selected_pvz_expires_at = None, None
+        add_notification(db, bg_tasks, emp.id, "Доступ к ПВЗ отозван", f"Доступ к ПВЗ «{pvz.name}» отозван руководителем.", "error")
+        db.commit()
+        return {"status": "success"}
+    return {"status": "info"}

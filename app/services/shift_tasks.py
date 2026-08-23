@@ -1,4 +1,5 @@
 import asyncio
+import re
 from datetime import datetime, timedelta, timezone
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
@@ -31,6 +32,38 @@ def get_tz_offset_hours(tz_name: str | None) -> int:
 
 def get_safe_tz(tz_name: str | None) -> timezone:
     return timezone(timedelta(hours=get_tz_offset_hours(tz_name)))
+
+def format_season_text_ru(season_key: str) -> str:
+    if not season_key:
+        return ""
+    parts = season_key.split("-")
+    if len(parts) < 2:
+        return season_key
+    year, q_key = parts[0], parts[1]
+    quarters_map = {"Q1": "I Квартал", "Q2": "II Квартал", "Q3": "III Квартал", "Q4": "IV Квартал"}
+    q_name = quarters_map.get(q_key, q_key)
+    
+    role_name = ""
+    if len(parts) >= 3:
+        role = parts[2]
+        if role == "main_employee": role_name = "Основной сотрудник"
+        elif role == "additional_employee": role_name = "Дополнительный сотрудник"
+            
+    return f"{q_name} {year} ({role_name})" if role_name else f"{q_name} {year}"
+
+def is_valid_timezone_name(tz_name: str) -> bool:
+    try:
+        from zoneinfo import ZoneInfo
+        ZoneInfo(tz_name)
+        return True
+    except Exception:
+        pattern = re.compile(r"^[A-Za-z0-9_\-]+(/[A-Za-z0-9_\-]+)+$")
+        return bool(pattern.match(tz_name))
+
+def localize_datetime(dt: datetime | None, tz_name: str | None) -> datetime | None:
+    if not dt: return None
+    if dt.tzinfo is None: dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(get_safe_tz(tz_name))
 
 def get_rate_for_role(db: Session, role: str | None) -> int:
     role = role or "main_employee"

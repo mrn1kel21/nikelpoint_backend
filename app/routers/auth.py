@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session
 from app.core.config import (
     ACCESS_TOKEN_EXPIRE_MINUTES, ADMIN_USERNAME, ADMIN_PASSWORD, ADMIN_TOKEN_EXPIRE,
     YANDEX_CLIENT_ID, YANDEX_CLIENT_SECRET, YANDEX_CLIENT_ID_ANDROID, YANDEX_CLIENT_SECRET_ANDROID,
-    TELEGRAM_CLIENT_ID, TELEGRAM_CLIENT_ID_ANDROID
+    TELEGRAM_CLIENT_ID, TELEGRAM_CLIENT_ID_ANDROID, validate_file
 )
 from app.core.database import get_db, save_obj, get_or_404
 from app.core.security import (
@@ -22,6 +22,7 @@ from app.core.security import (
     decode_token, get_current_user, tg_guard, now_utc
 )
 from app.models.user import User, RefreshToken, PasswordResetToken, MaxAuthSession, UserBiometric
+from app.models.shift import Shift, StandaloneFine
 from app.schemas.auth import (
     TokenResponse, LoginRequest, AdminLoginRequest, VerifyPinRequest, SetPinCodeRequest,
     SendPinResetCodeRequest, ResetPinCodeRequest, SendCodeRequest, VerifyCodeRequest,
@@ -32,14 +33,16 @@ from app.schemas.auth import (
 )
 from app.schemas.user import UserOut, UpdateTimezoneRequest
 from app.services.telegram import (
-    upload_registration_docs_to_telegram, verify_telegram_id_token, exchange_vk_code_for_user_info,
-    upload_to_telegram, upload_avatar_to_telegram
+    upload_registration_docs_to_telegram, verify_telegram_id_token, exchange_vk_code_for_user_info
 )
 from app.services.email import send_email_via_mailersend
 from app.services.push import add_notification
 from app.services.shift_tasks import get_safe_tz
+from max_bot.bot import process_bot_started, process_callback, process_message
 
 router = APIRouter(tags=["Auth"])
+
+# --- РЕГИСТРАЦИЯ И ВХОД ПО ЛОГИНУ/ПАРОЛЮ ---
 
 @router.post("/auth/register", response_model=UserOut, status_code=201)
 async def register(
@@ -60,6 +63,11 @@ async def register(
     
     if db.scalar(select(User).where((User.login == clean_login) | (User.email == clean_email))): 
         raise HTTPException(400, "Логин или email уже заняты")
+
+    await validate_file(passport)
+    await validate_file(registration)
+    await validate_file(inn)
+    await validate_file(snils)
 
     phone_clean, card_clean = re.sub(r"\D", "", phone), re.sub(r"\D", "", card_number)
     p_hash = await hash_password_async(password) if password else ""
@@ -95,7 +103,7 @@ async def register(
 async def login(request: Request, data: LoginRequest, db: Session = Depends(get_db)):
     u = db.scalar(select(User).where((User.login == data.login) | (User.email == data.login.lower())))
     if not u or not u.password_hash or not await verify_password_async(data.password, u.password_hash):
-        raise HTTPException(401, "Неверный логин или пароль")
+        raise HTTPException(401, "Неверные данные")
         
     tok, jti, exp = create_refresh_token(str(u.id), timedelta(days=30))
     save_obj(db, RefreshToken(user_id=u.id, token_jti=jti, expires_at=exp))
@@ -104,9 +112,9 @@ async def login(request: Request, data: LoginRequest, db: Session = Depends(get_
 @router.post("/auth/refresh", response_model=TokenResponse)
 def refresh_token(refresh_token: str = Form(...), db: Session = Depends(get_db)):
     payload = decode_token(refresh_token)
-    if payload.get("typ") != "refresh": raise HTTPException(401, "Неверный тип токена")
+    if payload.get("typ") != "refresh": raise HTTPException(401, "Invalid")
     row = db.scalar(select(RefreshToken).where(RefreshToken.token_jti == payload.get("jti")))
-    if not row or row.revoked or not (u := db.get(User, int(payload.get("sub", 0)))): raise HTTPException(401, "Токен недействителен")
+    if not row or row.revoked or not (u := db.get(User, int(payload.get("sub", 0)))): raise HTTPException(401, "Invalid/revoked")
     row.revoked = True
     tok, jti, exp = create_refresh_token(str(u.id), timedelta(days=30))
     save_obj(db, RefreshToken(user_id=u.id, token_jti=jti, expires_at=exp))
@@ -118,6 +126,8 @@ def logout(refresh_token: str = Form(...), db: Session = Depends(get_db)):
         row.revoked = True
         db.commit()
     return {"status": "ok"}
+
+# --- ПИН-КОД ---
 
 @router.post("/auth/verify-pin", response_model=TokenResponse)
 async def verify_pin(request: Request, data: VerifyPinRequest, u: User = Depends(get_current_user), db: Session = Depends(get_db)):
@@ -131,10 +141,303 @@ async def verify_pin(request: Request, data: VerifyPinRequest, u: User = Depends
 async def set_pin_code(data: SetPinCodeRequest, u: User = Depends(get_current_user), db: Session = Depends(get_db)):
     u.pin_code_hash = await hash_password_async(data.pin_code.strip())
     db.commit()
-    return {"status": "success", "message": "ПИН-код сохранен"}
+    return {"status": "success", "message": "ПИН-код успешно сохранен"}
+
+@router.post("/auth/send-pin-reset-code")
+async def send_pin_reset_code(request: Request, data: SendPinResetCodeRequest, db: Session = Depends(get_db)):
+    user = db.scalar(select(User).where(User.email == data.email.strip().lower()))
+    if not user:
+        raise HTTPException(404, "Пользователь с такой почтой не найден")
+    code = f"{random.randint(100000, 999999)}"
+    user.email_verification_code = code
+    db.commit()
+    
+    html_body = f"<div style='font-family:sans-serif;padding:20px;text-align:center;'><h2>Сброс ПИН-кода NikelPoint</h2><p>Код: <b>{code}</b></p></div>"
+    success = await send_email_via_mailersend(to_email=user.email, subject="Сброс ПИН-кода — NikelPoint", html_content=html_body)
+    if not success:
+        return {"status": "dev_mode", "message": "Код выведен в консоль.", "code": code}
+    return {"status": "success", "message": "Код отправлен на почту."}
+
+@router.post("/auth/reset-pin-code", response_model=TokenResponse)
+async def reset_pin_code(data: ResetPinCodeRequest, db: Session = Depends(get_db)):
+    user = db.scalar(select(User).where(User.email == data.email.strip().lower()))
+    if not user or user.email_verification_code != data.code.strip():
+        raise HTTPException(400, "Неверный код сброса")
+        
+    user.pin_code_hash = await hash_password_async(data.new_pin_code.strip())
+    user.email_verification_code = None
+    db.commit()
+    
+    tok, jti, exp = create_refresh_token(str(user.id), timedelta(days=30))
+    save_obj(db, RefreshToken(user_id=user.id, token_jti=jti, expires_at=exp))
+    return TokenResponse(access_token=create_access_token(str(user.id), timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)), refresh_token=tok)
+
+# --- WEBAUTHN (БИОМЕТРИЯ) ---
+
+@router.post("/auth/webauthn/register-options")
+async def webauthn_register_options(u: User = Depends(get_current_user)):
+    challenge = hmac.new(b"webauthn", os.urandom(32), "sha256").hexdigest()
+    return {"challenge": challenge, "user_id": str(u.id), "user_name": u.full_name or u.login, "rp_name": "NikelPoint"}
+
+@router.post("/auth/webauthn/register-verify")
+async def webauthn_register_verify(data: WebAuthnRegisterVerifyRequest, u: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    if not db.scalar(select(UserBiometric).where(UserBiometric.credential_id == data.credential_id)):
+        db.add(UserBiometric(user_id=u.id, credential_id=data.credential_id, public_key=data.public_key))
+        db.commit()
+    return {"status": "success", "message": "Отпечаток пальца успешно привязан"}
+
+@router.post("/auth/webauthn/login-options")
+async def webauthn_login_options():
+    return {"challenge": hmac.new(b"webauthn", os.urandom(32), "sha256").hexdigest()}
+
+@router.post("/auth/webauthn/login-verify", response_model=TokenResponse)
+async def webauthn_login_verify(data: WebAuthnLoginVerifyRequest, db: Session = Depends(get_db)):
+    bio = db.scalar(select(UserBiometric).where(UserBiometric.credential_id == data.credential_id))
+    if not bio or not (u := db.get(User, bio.user_id)) or not u.is_active:
+        raise HTTPException(400, "Биометрический ключ не найден")
+    tok, jti, exp = create_refresh_token(str(u.id), timedelta(days=30))
+    save_obj(db, RefreshToken(user_id=u.id, token_jti=jti, expires_at=exp))
+    return TokenResponse(access_token=create_access_token(str(u.id), timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)), refresh_token=tok)
+
+# --- OAUTH ЛОГИН И СВЯЗЫВАНИЕ ---
+
+@router.post("/auth/oauth-login")
+async def oauth_login(data: OAuthLoginRequest, db: Session = Depends(get_db)):
+    u, target_uid, target_email = None, data.uid, data.email
+    if data.provider == "yandex" and data.code:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            token_res = await client.post("https://oauth.yandex.ru/token", data={"grant_type": "authorization_code", "code": data.code, "client_id": YANDEX_CLIENT_ID, "client_secret": YANDEX_CLIENT_SECRET, "redirect_uri": (data.redirect_uri or "").rstrip('/')})
+            if token_res.is_success:
+                prof = (await client.get("https://login.yandex.ru/info", headers={"Authorization": f"OAuth {token_res.json().get('access_token')}"})).json()
+                target_uid = str(prof.get("id"))
+                target_email = prof.get("default_email")
+
+    if data.provider == "vk" and data.code:
+        target_uid, target_email = await exchange_vk_code_for_user_info(data.code, data.code_verifier, data.device_id, data.redirect_uri or "", data.state)
+
+    if data.provider == "telegram" and data.id_token:
+        payload = await verify_telegram_id_token(data.id_token)
+        target_uid = str(payload.get("id") or payload.get("sub"))
+
+    if not target_uid:
+        return {"register": True, "provider": data.provider, "uid": None, "email": ""}
+
+    attr_map = {"yandex": User.yandex_id, "vk": User.vk_id, "telegram": User.telegram_id, "google": User.google_id, "mailru": User.mailru_id}
+    if attr := attr_map.get(data.provider):
+        u = db.scalar(select(User).where(attr == target_uid))
+
+    if not u and target_email:
+        u = db.scalar(select(User).where(User.email == target_email.lower()))
+        if u and attr:
+            setattr(u, attr.key, target_uid)
+            u.is_email_verified = True
+            db.commit()
+
+    if not u:
+        return {"register": True, "provider": data.provider, "uid": target_uid, "email": target_email or ""}
+
+    tok, jti, exp = create_refresh_token(str(u.id), timedelta(days=30))
+    save_obj(db, RefreshToken(user_id=u.id, token_jti=jti, expires_at=exp))
+    return TokenResponse(access_token=create_access_token(str(u.id), timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)), refresh_token=tok)
+
+# --- MAX BOT ВЕБХУКИ И ИНТЕГРАЦИЯ ---
+
+@router.post("/auth/max-webhook")
+async def max_webhook(request: Request):
+    try:
+        body = await request.json()
+        updates = body.get("updates", [body]) if isinstance(body, dict) else (body if isinstance(body, list) else [])
+        for update in updates:
+            if not isinstance(update, dict): continue
+            u_type = update.get("update_type")
+            if u_type == "bot_started": asyncio.create_task(process_bot_started(update))
+            elif "callback" in update or u_type in ("callback", "callback_query", "message_callback"):
+                asyncio.create_task(process_callback(update.get("callback") or update, update.get("message", {}).get("body", {}).get("mid")))
+            elif "message" in update or u_type == "message_created":
+                asyncio.create_task(process_message(update.get("message") or update))
+    except Exception as e: pass
+    return {"status": "ok"}
+
+@router.post("/auth/max-link")
+def gen_max_link(u: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    u.max_token = uuid.uuid4().hex
+    db.commit()
+    return {"url": f"https://max.ru/{os.getenv('MAX_BOT_USERNAME', 'se13709891_bot')}?start={u.max_token}"}
+
+@router.post("/auth/max-bind")
+def bind_max(data: MaxBindRequest, db: Session = Depends(get_db)):
+    u = get_or_404(db, User, db.scalar(select(User.id).where(User.max_token == data.token)))
+    u.max_id, u.max_token = data.max_id, None
+    db.commit()
+    return {"status": "ok", "full_name": u.full_name or u.login}
+
+@router.post("/auth/max-bind-phone")
+def bind_max_phone(data: MaxBindPhoneRequest, db: Session = Depends(get_db)):
+    clean_phone = re.sub(r"\D", "", data.phone)
+    u = db.scalar(select(User).where(User.phone == clean_phone))
+    session = db.scalar(select(MaxAuthSession).where(MaxAuthSession.max_id == data.max_id, MaxAuthSession.status == "pending").order_by(MaxAuthSession.created_at.desc()).limit(1))
+    
+    if not u:
+        if session: session.status, session.phone = "prefill", clean_phone; db.commit()
+        raise HTTPException(404, "Сотрудник с таким номером не найден")
+        
+    u.max_id = data.max_id
+    if session: session.status, session.user_id, session.phone = "authenticated", u.id, clean_phone
+    db.commit()
+    return {"status": "ok", "full_name": u.full_name or u.login}
+
+@router.post("/auth/max-login-init")
+def max_login_init(db: Session = Depends(get_db)):
+    token = uuid.uuid4().hex
+    db.add(MaxAuthSession(token=token, status="pending"))
+    db.commit()
+    return {"token": token, "bot_url": f"https://max.ru/{os.getenv('MAX_BOT_USERNAME', 'se13709891_bot')}?start=login_{token}"}
+
+@router.get("/auth/max-login-check/{token}")
+def max_login_check(token: str, db: Session = Depends(get_db)):
+    session = db.scalar(select(MaxAuthSession).where(MaxAuthSession.token == token))
+    if not session: raise HTTPException(404, "Сессия не найдена")
+    if session.status == "authenticated" and (u := db.get(User, session.user_id)):
+        tok, jti, exp = create_refresh_token(str(u.id), timedelta(days=30))
+        save_obj(db, RefreshToken(user_id=u.id, token_jti=jti, expires_at=exp))
+        return {"status": "authenticated", "access_token": create_access_token(str(u.id), timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)), "refresh_token": tok}
+    return {"status": session.status}
+
+@router.post("/auth/max-login-associate")
+def max_login_associate(data: MaxAssociateRequest, x_bot_key: str = Header(""), db: Session = Depends(get_db)):
+    tg_guard(x_bot_key)
+    session = get_or_404(db, MaxAuthSession, db.scalar(select(MaxAuthSession.id).where(MaxAuthSession.token == data.token)))
+    session.max_id = data.max_id
+    db.commit()
+    return {"status": "ok"}
+
+@router.get("/auth/profile-by-phone/{phone}", response_model=UserOut)
+def get_profile_by_phone(phone: str, x_bot_key: str = Header(""), db: Session = Depends(get_db)):
+    tg_guard(x_bot_key)
+    return get_or_404(db, User, db.scalar(select(User.id).where(User.phone == re.sub(r"\D", "", phone))))
+
+@router.get("/auth/max/profile/{max_id}", response_model=UserOut)
+def get_max_profile(max_id: str, x_bot_key: str = Header(""), db: Session = Depends(get_db)):
+    tg_guard(x_bot_key)
+    return get_or_404(db, User, db.scalar(select(User.id).where(User.max_id == max_id)))
+
+@router.get("/auth/max/shifts/{max_id}")
+def get_max_shifts(max_id: str, x_bot_key: str = Header(""), db: Session = Depends(get_db)):
+    tg_guard(x_bot_key)
+    u = get_or_404(db, User, db.scalar(select(User.id).where(User.max_id == max_id)))
+    tz = get_safe_tz(u.timezone or "Europe/Moscow")
+    return [{
+        "id": s.id, "pvz": s.pvz_name, "date": s.start_time.astimezone(tz).strftime("%d.%m.%Y") if s.start_time else "-",
+        "start": s.start_time.astimezone(tz).strftime("%H:%M") if s.start_time else "-",
+        "end": s.end_time.astimezone(tz).strftime("%H:%M") if s.end_time else "-", "income": s.income, "status": s.status
+    } for s in db.scalars(select(Shift).where(Shift.user_id == u.id).order_by(Shift.start_time.desc())).all()]
+
+@router.get("/auth/max/fines/{max_id}")
+def get_max_fines(max_id: str, x_bot_key: str = Header(""), db: Session = Depends(get_db)):
+    tg_guard(x_bot_key)
+    u = get_or_404(db, User, db.scalar(select(User.id).where(User.max_id == max_id)))
+    tz = get_safe_tz(u.timezone or "Europe/Moscow")
+    return [{
+        "id": f.id, "amount": f.amount, "reason": f.reason, "created_at": f.created_at.astimezone(tz).strftime("%d.%m.%Y") if f.created_at else "-"
+    } for f in db.scalars(select(StandaloneFine).where(StandaloneFine.user_id == u.id).order_by(StandaloneFine.created_at.desc())).all()]
+
+@router.post("/auth/max/update-timezone/{max_id}")
+def post_max_timezone(max_id: str, data: UpdateTimezoneRequest, x_bot_key: str = Header(""), db: Session = Depends(get_db)):
+    tg_guard(x_bot_key)
+    u = get_or_404(db, User, db.scalar(select(User.id).where(User.max_id == max_id)))
+    u.timezone = data.timezone
+    db.commit()
+    return {"status": "success", "timezone": u.timezone}
+
+# --- ПОЧТА И ПАРОЛИ ---
+
+@router.post("/auth/send-verification-code")
+async def send_verification_code(request: Request, data: SendCodeRequest, db: Session = Depends(get_db)):
+    user = db.scalar(select(User).where(User.email == data.email.lower()))
+    if not user: raise HTTPException(404, "Пользователь не найден")
+    code = f"{random.randint(100000, 999999)}"
+    user.email_verification_code = code
+    db.commit()
+    await send_email_via_mailersend(user.email, "Код подтверждения NikelPoint", f"Код: {code}")
+    return {"status": "success", "message": "Код отправлен"}
+
+@router.post("/auth/verify-email-code")
+def verify_email_code(data: VerifyCodeRequest, db: Session = Depends(get_db)):
+    user = db.scalar(select(User).where(User.email == data.email.lower()))
+    if not user or user.email_verification_code != data.code.strip(): raise HTTPException(400, "Неверный код")
+    user.is_email_verified, user.email_verification_code = True, None
+    db.commit()
+    return {"status": "success"}
+
+@router.post("/auth/forgot-password")
+async def forgot_password(request: Request, data: RequestResetRequest, db: Session = Depends(get_db)):
+    u = db.scalar(select(User).where(User.phone == re.sub(r"\D", "", data.phone)))
+    if not u: return {"message": "Запрос обработан"}
+    token = uuid.uuid4().hex
+    db.add(PasswordResetToken(user_id=u.id, token=token, expires_at=now_utc() + timedelta(hours=1)))
+    db.commit()
+    await send_email_via_mailersend(u.email, "Сброс пароля", f"Ссылка: {os.getenv('SITE_URL')}/reset-password?token={token}")
+    return {"message": "Инструкции отправлены"}
+
+@router.post("/auth/reset-password")
+async def reset_password(data: ResetPasswordRequest, db: Session = Depends(get_db)):
+    row = db.scalar(select(PasswordResetToken).where(PasswordResetToken.token == data.token, PasswordResetToken.expires_at > now_utc(), PasswordResetToken.used == False))
+    if not row or not (u := db.get(User, row.user_id)): raise HTTPException(400, "Ссылка устарела")
+    u.password_hash = await hash_password_async(data.new_password)
+    row.used = True
+    db.commit()
+    return {"message": "Пароль изменен"}
 
 @router.post("/admin/login", response_model=TokenResponse)
 async def admin_login(request: Request, data: AdminLoginRequest):
     is_valid = await verify_password_async(data.password, ADMIN_PASSWORD) if ADMIN_PASSWORD.startswith(("$2a$", "$2b$")) else hmac.compare_digest(data.password, ADMIN_PASSWORD)
-    if data.username != ADMIN_USERNAME or not is_valid: raise HTTPException(401, "Неверный логин/пароль администратора")
+    if data.username != ADMIN_USERNAME or not is_valid: raise HTTPException(401, "Неверный логин/пароль")
     return TokenResponse(access_token=create_access_token(ADMIN_USERNAME, timedelta(minutes=ADMIN_TOKEN_EXPIRE), role="admin"))
+
+# --- TELEGRAM БОТ РУЧКИ ---
+
+@router.post("/auth/telegram/update-timezone/{t_id}")
+def tg_update_timezone(t_id: str, data: UpdateTimezoneRequest, x_bot_key: str = Header(""), db: Session = Depends(get_db)):
+    tg_guard(x_bot_key)
+    u = get_or_404(db, User, db.scalar(select(User.id).where(User.telegram_id == t_id)))
+    u.timezone = data.timezone
+    db.commit()
+    return {"status": "success", "timezone": u.timezone}
+
+@router.post("/auth/telegram-link")
+def gen_tg_link(u: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    u.telegram_token = uuid.uuid4().hex
+    db.commit()
+    return {"url": f"https://t.me/n1kel_bot?start={u.telegram_token}"}
+
+@router.post("/auth/telegram-bind")
+def bind_tg(data: TelegramBindRequest, db: Session = Depends(get_db)):
+    u = get_or_404(db, User, db.scalar(select(User.id).where(User.telegram_token == data.token)))
+    u.telegram_id, u.telegram_token = data.telegram_id, None
+    db.commit()
+    return {"status": "ok", "full_name": u.full_name or u.login}
+
+@router.get("/auth/telegram/profile/{t_id}", response_model=UserOut)
+def tg_profile(t_id: str, x_bot_key: str = Header(""), db: Session = Depends(get_db)):
+    tg_guard(x_bot_key)
+    return get_or_404(db, User, db.scalar(select(User.id).where(User.telegram_id == t_id)))
+
+@router.get("/auth/telegram/shifts/{t_id}")
+def tg_shifts(t_id: str, x_bot_key: str = Header(""), db: Session = Depends(get_db)):
+    tg_guard(x_bot_key)
+    u = get_or_404(db, User, db.scalar(select(User.id).where(User.telegram_id == t_id)))
+    tz = get_safe_tz(u.timezone or "Europe/Moscow")
+    return [{
+        "id": s.id, "pvz": s.pvz_name, "date": s.start_time.astimezone(tz).strftime("%d.%m.%Y") if s.start_time else "-",
+        "start": s.start_time.astimezone(tz).strftime("%H:%M") if s.start_time else "-",
+        "end": s.end_time.astimezone(tz).strftime("%H:%M") if s.end_time else "-", "income": s.income, "status": s.status
+    } for s in db.scalars(select(Shift).where(Shift.user_id == u.id).order_by(Shift.start_time.desc())).all()]
+
+@router.get("/auth/telegram/fines/{t_id}")
+def tg_fines(t_id: str, x_bot_key: str = Header(""), db: Session = Depends(get_db)):
+    tg_guard(x_bot_key)
+    u = get_or_404(db, User, db.scalar(select(User.id).where(User.telegram_id == t_id)))
+    tz = get_safe_tz(u.timezone or "Europe/Moscow")
+    return [{
+        "id": f.id, "amount": f.amount, "reason": f.reason, "created_at": f.created_at.astimezone(tz).strftime("%d.%m.%Y") if f.created_at else "-"
+    } for f in db.scalars(select(StandaloneFine).where(StandaloneFine.user_id == u.id).order_by(StandaloneFine.created_at.desc())).all()]

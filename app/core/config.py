@@ -1,13 +1,19 @@
-from pathlib import Path
 import os
 import re
+from pathlib import Path
 from dotenv import load_dotenv
+from fastapi import HTTPException, UploadFile
+
+try:
+    import magic
+except ImportError:
+    magic = None
 
 load_dotenv()
 
 # --- ФЛАГИ ОКРУЖЕНИЯ ---
 IS_VERCEL = os.getenv("VERCEL") == "1"
-IS_RENDER = os.getenv("RENDER") == "true"
+IS_RENDER = os.getenv("RENDER") == "true" or os.getenv("RENDER_SERVICE_ID") is not None
 
 # --- ПУТИ К ДИРЕКТОРИЯМ ---
 if IS_VERCEL:
@@ -17,7 +23,7 @@ else:
     UPLOAD_DIR = Path("uploads").resolve()
     TEMPLATES_DIR = Path("templates").resolve()
 
-# Безопасное создание необходимых папок
+# Безопасное создание папок
 try:
     UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
     TEMPLATES_DIR.mkdir(parents=True, exist_ok=True)
@@ -25,6 +31,47 @@ except OSError:
     pass
 
 MAX_FILE_SIZE = 10 * 1024 * 1024  # 10 MB
+
+# Автосоздание шаблонов при отсутствии
+for t_name in ["sick", "vacation", "resignation", "other"]:
+    t_file = TEMPLATES_DIR / f"{t_name}.pdf"
+    if not t_file.exists():
+        try:
+            t_file.write_text(
+                f"ОБРАЗЕЦ ЗАЯВЛЕНИЯ: {t_name.upper()}\n\n"
+                f"Я, ___________________________________, прошу предоставить мне {t_name.upper()} "
+                f"с «___» __________ 202__ г.\n\nПодпись: _______________  Дата: ___________",
+                encoding="utf-8"
+            )
+        except OSError:
+            pass
+
+async def validate_file(file: UploadFile, max_size: int = MAX_FILE_SIZE):
+    """Валидация размера и расширения/MIME-типа загружаемых файлов."""
+    content = await file.read(max_size + 1)
+    if len(content) > max_size:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Размер файла превышает максимально допустимый лимит {max_size / (1024 * 1024)} МБ."
+        )
+    await file.seek(0)
+    header_chunk = content[:2048]
+    mime_type = None
+    if magic:
+        try:
+            mime_type = magic.from_buffer(header_chunk, mime=True)
+        except Exception:
+            pass
+            
+    if not mime_type:
+        mime_type = file.content_type or "application/octet-stream"
+        
+    allowed_mimes = ["image/jpeg", "image/png", "application/pdf", "image/webp"]
+    if mime_type not in allowed_mimes:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Неподдерживаемый тип файла: {mime_type}. Допускаются только форматы JPEG, PNG, WEBP и PDF."
+        )
 
 # --- БЕЗОПАСНОСТЬ И JWT ---
 SECRET_KEY = os.getenv("SECRET_KEY", "super-secret-key-change-me")
@@ -75,6 +122,8 @@ VK_CLIENT_SECRET_ANDROID = os.getenv("VK_CLIENT_SECRET_ANDROID", "")
 
 VAPID_PRIVATE_KEY = os.getenv("VAPID_PRIVATE_KEY", "BO6BG1DtfQDuk-KES4K4QoJUZZY6Lgw9M2yx_g1j57x2nh7gCM9d3K-k2apvB9wSKC05RHI7CkgkVP8CniUnTP0")
 VAPID_CLAIMS = {"sub": os.getenv("VAPID_ADMIN_EMAIL", "mailto:nikolaikuzm0@gmail.com")}
+
+SITE_URL = os.getenv("SITE_URL", "https://nikelpoint-frontend.vercel.app")
 
 SHIFT_KEYS = ("pkg_mailka", "pkg_medium", "pkg_large", "tape", "re_16_25", "re_25_40", "re_30_40", "re_50_60", "re_70_80")
 ALLOWED_USER_ROLES = {"user", "employee", "manager", "owner"}
