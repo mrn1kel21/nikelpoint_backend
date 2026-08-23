@@ -1,11 +1,15 @@
-from datetime import timedelta
+import json
+import asyncio
+from datetime import datetime, timezone, timedelta
 from fastapi import APIRouter, Depends, HTTPException, Request, BackgroundTasks
+from fastapi.responses import StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db, save_obj, get_or_404
 from app.core.security import get_current_user, get_manager_user, now_utc
 from app.models.pvz import PVZ
+from app.models.shift import Shift
 from app.models.common import Notification
 from app.models.user import User
 from app.schemas.pvz import PVZOut, CreatePVZRequest, UpdatePVZRequest, ResolveAccessRequest
@@ -69,6 +73,50 @@ def get_pvz_access_status(pvz_id: int, u: User = Depends(get_current_user), db: 
     n = db.scalar(select(Notification).where(Notification.requester_id == u.id, Notification.pvz_id == pvz_id, Notification.type == "access_request").order_by(Notification.created_at.desc()))
     return {"status": n.status or "pending"} if n else {"status": "none"}
 
+@router.get("/pvz/{pvz_id}/events")
+async def get_pvz_events(pvz_id: int, request: Request, db: Session = Depends(get_db)):
+    """Эндпоинт реального времени (SSE) и списка событий ПВЗ для экрана PvzScreen."""
+    p = get_or_404(db, PVZ, pvz_id)
+    
+    accept = request.headers.get("accept", "")
+    if "text/event-stream" in accept:
+        async def event_generator():
+            try:
+                yield f"data: {json.dumps({'event': 'connected', 'pvz_id': pvz_id, 'has_active_shift': p.has_active_shift})}\n\n"
+                while True:
+                    if await request.is_disconnected():
+                        break
+                    await asyncio.sleep(15)
+                    yield f"data: {json.dumps({'event': 'ping', 'timestamp': datetime.now(timezone.utc).isoformat()})}\n\n"
+            except asyncio.CancelledError:
+                pass
+
+        return StreamingResponse(event_generator(), media_type="text/event-stream")
+
+    shifts = db.scalars(select(Shift).where(Shift.pvz_id == pvz_id).order_by(Shift.start_time.desc()).limit(10)).all()
+    notifications = db.scalars(select(Notification).where(Notification.pvz_id == pvz_id).order_by(Notification.created_at.desc()).limit(10)).all()
+    
+    events_list = []
+    for s in shifts:
+        events_list.append({
+            "id": f"shift-{s.id}",
+            "type": "shift",
+            "title": f"Смена ({s.status})",
+            "text": f"{s.user_full_name}: {s.shift_role or 'Сотрудник'}",
+            "created_at": s.start_time.isoformat() if s.start_time else None
+        })
+    for n in notifications:
+        events_list.append({
+            "id": f"notif-{n.id}",
+            "type": n.type,
+            "title": n.title,
+            "text": n.text,
+            "created_at": n.created_at.isoformat() if n.created_at else None
+        })
+        
+    events_list.sort(key=lambda x: x.get("created_at") or "", reverse=True)
+    return {"pvz_id": pvz_id, "has_active_shift": p.has_active_shift, "events": events_list}
+
 @router.post("/notifications/{n_id}/resolve")
 def resolve_access(n_id: int, data: ResolveAccessRequest, bg_tasks: BackgroundTasks, u: User = Depends(get_current_user), db: Session = Depends(get_db)):
     n = get_or_404(db, Notification, n_id)
@@ -84,7 +132,7 @@ def resolve_access(n_id: int, data: ResolveAccessRequest, bg_tasks: BackgroundTa
         
         add_notification(
             db, bg_tasks, n.requester_id, "Доступ предоставлен" if is_approved else "Доступ отклонен", 
-            f"Ваш запрос на доступ к ПВЗ «{p_name}» был {'одобрено' if is_approved else 'отклонен руководством'}.", 
+            f"Ваш запрос на доступ к ПВЗ «{p_name}» был {'одобрен' if is_approved else 'отклонен руководством'}.", 
             "success" if is_approved else "error"
         )
         
