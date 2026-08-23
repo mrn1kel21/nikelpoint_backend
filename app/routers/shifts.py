@@ -304,7 +304,8 @@ def unified_delete_shift(
 # --- СТАВКИ СМЕН ---
 
 @router.get("/shift/rates")
-def get_shift_rates(u: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def get_shift_rates(db: Session = Depends(get_db)):
+    """Публичный эндпоинт для получения ставок смен (не требует авторизации)."""
     return {
         "main_employee": get_rate_for_role(db, "main_employee"),
         "additional_employee": get_rate_for_role(db, "additional_employee")
