@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 from typing import Literal
-from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks
+from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks, Query
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
@@ -18,13 +18,12 @@ from app.services.telegram import file_url
 
 router = APIRouter(tags=["Shifts"])
 
-# --- УНИВЕРСАЛЬНЫЙ СПИСОК СМЕН И ИСТОРИИ ---
-
 @router.get("/shifts")
 def get_unified_shifts(
     scope: Literal["my", "managed", "all"] = "my",
     sort_by: str = "created_at",
     order: Literal["asc", "desc"] = "desc",
+    month: str | None = Query(None),  # 👈 Добавлена поддержка фильтрации по месяцу "YYYY-MM"
     u: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
@@ -58,7 +57,10 @@ def get_unified_shifts(
                 return str(dct.get("userName", "") or "")
             return dt or datetime.min.replace(tzinfo=timezone.utc)
             
-        return [x[0] for x in sorted(items, key=key_fn, reverse=reverse)]
+        res = [x[0] for x in sorted(items, key=key_fn, reverse=reverse)]
+        if month:
+            res = [x for x in res if str(x.get("start_time") or x.get("created_at") or "").startswith(month) or str(x.get("date") or "").endswith(month)]
+        return res
 
     elif scope == "managed":
         if u.role not in ("manager", "owner", "admin"):
@@ -89,7 +91,17 @@ def get_unified_shifts(
         }
         col = sort_col_map.get(sort_by, Shift.id)
         stmt = stmt.order_by(col.desc() if order == "desc" else col.asc())
-        return db.scalars(stmt).all()
+        shifts = db.scalars(stmt).all()
+        
+        out = []
+        for s in shifts:
+            formatted = _format_history(s, True, db)
+            if month:
+                s_date = str(formatted.get("start_time") or formatted.get("created_at") or "")
+                if not s_date.startswith(month):
+                    continue
+            out.append(formatted)
+        return out
 
     elif scope == "all":
         if u.role not in ("owner", "admin"):
@@ -98,8 +110,13 @@ def get_unified_shifts(
         
         out = []
         for s in shifts:
+            formatted = _format_history(s, True, db)
+            if month:
+                s_date = str(formatted.get("start_time") or formatted.get("created_at") or "")
+                if not s_date.startswith(month):
+                    continue
             out.append({
-                **_format_history(s, True, db),
+                **formatted,
                 "total_hours": round(((ensure_utc(s.end_time) or now_utc()) - ensure_utc(s.start_time)).total_seconds()/3600, 2) if s.start_time else 0,
                 "calculated_salary": s.income
             })
@@ -120,11 +137,7 @@ def get_unified_shifts(
 # --- СМЕНЫ ПВЗ ---
 
 @router.get("/shift/pvz/{pvz_id}")
-def get_pvz_shifts(
-    pvz_id: int, 
-    u: User = Depends(get_current_user), 
-    db: Session = Depends(get_db)
-):
+def get_pvz_shifts(pvz_id: int, u: User = Depends(get_current_user), db: Session = Depends(get_db)):
     shifts = db.scalars(select(Shift).where(Shift.pvz_id == pvz_id, Shift.status == "active")).all()
     return {
         "main_employee": next((s for s in shifts if s.shift_role == "main_employee"), None), 
@@ -305,7 +318,7 @@ def unified_delete_shift(
 
 @router.get("/shift/rates")
 def get_shift_rates(db: Session = Depends(get_db)):
-    """Публичный эндпоинт для получения ставок смен (не требует авторизации)."""
+    """Публичный эндпоинт для получения ставок смен."""
     return {
         "main_employee": get_rate_for_role(db, "main_employee"),
         "additional_employee": get_rate_for_role(db, "additional_employee")

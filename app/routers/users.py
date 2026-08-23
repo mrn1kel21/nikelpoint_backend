@@ -23,7 +23,6 @@ from app.core.config import validate_file
 router = APIRouter(tags=["Users"])
 
 def fetch_users_with_stats(db: Session, users: List[User]) -> List[UserOut]:
-    """Формирует полный UserOut со статистикой смен и сезонных премий."""
     if not users:
         return []
     user_ids = [u.id for u in users]
@@ -74,11 +73,21 @@ def fetch_users_with_stats(db: Session, users: List[User]) -> List[UserOut]:
 
 def _assign_emp_logic(data: AssignEmployeeRequest, db: Session, bg_tasks: BackgroundTasks | None = None, manager_id: int | None = None):
     pvz = get_or_404(db, PVZ, data.pvz_id, "ПВЗ не найден")
-    if manager_id and pvz.manager_user_id != manager_id: raise HTTPException(403, "Не ваш ПВЗ")
-    if not (emp := db.scalar(select(User).where(User.full_name == data.full_name, User.phone == data.phone))):
-        raise HTTPException(404, "Сотрудник не найден")
-    if data.pvz_id not in emp.assigned_pvz_ids: 
-        emp.assigned_pvz_ids = emp.assigned_pvz_ids + [data.pvz_id]
+    if manager_id and pvz.manager_user_id != manager_id:
+        raise HTTPException(403, "Не ваш ПВЗ")
+    
+    clean_req_phone = re.sub(r"\D", "", data.phone)
+    candidates = db.scalars(select(User).where(User.full_name == data.full_name)).all()
+    emp = next((u for u in candidates if re.sub(r"\D", "", u.phone or "") == clean_req_phone), None)
+
+    if not emp:
+        emp = db.scalar(select(User).where(User.full_name == data.full_name))
+
+    if not emp:
+        raise HTTPException(404, "Сотрудник с таким ФИО и телефоном не найден")
+
+    if data.pvz_id not in (emp.assigned_pvz_ids or []): 
+        emp.assigned_pvz_ids = (emp.assigned_pvz_ids or []) + [data.pvz_id]
         
     add_notification(
         db, bg_tasks, emp.id, "Новое назначение на ПВЗ",
