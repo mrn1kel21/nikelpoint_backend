@@ -1,4 +1,5 @@
 import json
+import asyncio
 import anyio
 from urllib.parse import urlparse
 from datetime import datetime, timezone
@@ -88,7 +89,7 @@ def add_notification(
         bg_tasks.add_task(dispatch_web_pushes, user_id, title, text_data, n.id, n_type)
     else:
         try:
-            loop = anyio.get_running_loop()
+            loop = asyncio.get_running_loop()
             if loop.is_running():
                 loop.create_task(anyio.to_thread.run_sync(dispatch_web_pushes, user_id, title, text_data, n.id, n_type))
         except RuntimeError:
@@ -111,7 +112,7 @@ def add_notification(
     )
 
     try:
-        loop = anyio.get_running_loop()
+        loop = asyncio.get_running_loop()
         if loop.is_running():
             loop.create_task(ws_service.manager.send_to_user(user_id, ws_payload))
             return n
@@ -120,7 +121,7 @@ def add_notification(
 
     if ws_service.MAIN_LOOP and ws_service.MAIN_LOOP.is_running():
         try:
-            anyio.run_coroutine_threadsafe(ws_service.manager.send_to_user(user_id, ws_payload), ws_service.MAIN_LOOP)
+            asyncio.run_coroutine_threadsafe(ws_service.manager.send_to_user(user_id, ws_payload), ws_service.MAIN_LOOP)
         except Exception as ws_err:
             print(f"[WS-DISPATCH-ERROR] Ошибка отправки WebSocket: {ws_err}")
 
