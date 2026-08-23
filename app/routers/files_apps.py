@@ -6,7 +6,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.core.config import TEMPLATES_DIR, UPLOAD_DIR, TELEGRAM_BOT_TOKEN, REPORT_NAMES
+from app.core.config import TEMPLATES_DIR, UPLOAD_DIR, TELEGRAM_BOT_TOKEN, REPORT_NAMES, validate_file
 from app.core.database import get_db, save_obj, get_or_404
 from app.core.security import get_current_user, get_manager_user
 from app.models.common import UserApplication, StoredFile
@@ -37,6 +37,7 @@ async def upload_generic_file(
     u: User = Depends(get_current_user), 
     db: Session = Depends(get_db)
 ):
+    await validate_file(file)
     tg_id = await upload_to_telegram(file)
     f = _save_file_db(db, tg_id, file, u.id, "generic")
     return {"id": f.id, "telegram_file_id": tg_id, "url": f"/files/{tg_id}"}
@@ -52,6 +53,9 @@ async def upload_returns_photo(
     if s.user_id != u.id or s.status == "closed":
         raise HTTPException(403, "Чужая смена")
     
+    for file in files:
+        await validate_file(file)
+        
     ids = await upload_files_to_telegram(files, f"📸 Возвраты\n👤 {u.full_name or u.login}\n🆔 {s.id}")
     return {
         "success": True, 
@@ -66,6 +70,9 @@ async def upload_report(
     u: User = Depends(get_current_user), 
     db: Session = Depends(get_db)
 ):
+    for file in files:
+        await validate_file(file)
+
     active = db.scalar(select(Shift).where(Shift.user_id == u.id, Shift.pvz_id == pvz_id, Shift.status == "active"))
     ids = await upload_files_to_telegram(files, f"📄 {REPORT_NAMES.get(report_type, 'Документ')}\n👤 {u.full_name or u.login}")
     return {
@@ -74,7 +81,8 @@ async def upload_report(
     }
 
 @router.get("/files/{file_id:path}")
-async def serve_file(file_id: str, u: User = Depends(get_current_user)):
+async def serve_file(file_id: str):
+    """Публичный эндпоинт для раздачи аватарок, фото смен и документов в браузере."""
     safe_path = (UPLOAD_DIR / file_id).resolve()
     if safe_path.is_relative_to(UPLOAD_DIR) and safe_path.is_file():
         return FileResponse(safe_path)
@@ -87,7 +95,7 @@ async def serve_file(file_id: str, u: User = Depends(get_current_user)):
             
             data = res.json()
             if not data or not data.get("ok") or "result" not in data or "file_path" not in data["result"]:
-                raise HTTPException(404, "Файл не найден или устарел")
+                raise HTTPException(404, "Файл не найден или устарел в Telegram")
                 
             file_path = data['result']['file_path']
             url = f"https://api.telegram.org/file/bot{TELEGRAM_BOT_TOKEN}/{file_path}"
@@ -131,7 +139,8 @@ def delete_stored_file(file_id: int, u: User = Depends(get_current_user), db: Se
 # --- ШАБЛОНЫ И ЗАЯВЛЕНИЯ ---
 
 @router.get("/auth/templates/{doc_type}")
-def download_template(doc_type: str, u: User = Depends(get_current_user)):
+def download_template(doc_type: str):
+    """Публичный эндпоинт скачивания бланков заявлений."""
     if doc_type not in {"sick", "vacation", "resignation", "other"}:
         raise HTTPException(400, "Неверный тип шаблона")
     file_path = TEMPLATES_DIR / f"{doc_type}.pdf"
@@ -177,6 +186,7 @@ async def create_application(
     u: User = Depends(get_current_user), 
     db: Session = Depends(get_db)
 ):
+    await validate_file(file)
     tg_id = await upload_to_telegram(file)
     app_obj = UserApplication(
         user_id=u.id, user_full_name=u.full_name or u.login, 
