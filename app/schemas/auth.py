@@ -73,7 +73,7 @@ class WebAuthnLoginVerifyRequest(BaseModel):
     credential_id: str
 
 class OAuthLoginRequest(BaseModel):
-    provider: Literal["yandex", "telegram", "vk", "mailru", "google"]
+    provider: Literal["yandex", "yandex_android", "telegram", "vk", "mailru", "google"]
     uid: str | None = None
     code: str | None = None
     code_verifier: str | None = None
@@ -83,6 +83,8 @@ class OAuthLoginRequest(BaseModel):
     redirect_uri: str | None = None
     telegram_data: dict | None = None
     id_token: str | None = None
+    access_token: str | None = None
+    is_mobile: bool | None = False
 
 class VkBindRequest(BaseModel):
     code: str | None = None
@@ -99,10 +101,16 @@ class VkMobileLoginRequest(BaseModel):
     access_token: str = Field(..., description="OAuth access_token из VK ID SDK")
 
 class YandexBindRequest(BaseModel):
-    code: str
+    code: str | None = None
+    access_token: str | None = None
+    redirect_uri: str | None = None
 
 class YandexMobileBindRequest(BaseModel):
-    access_token: str = Field(..., description="OAuth access_token из Yandex SDK")
+    code: str | None = None
+    access_token: str | None = Field(None, description="OAuth access_token из Yandex SDK")
+    redirect_uri: str | None = None
 
 class YandexMobileLoginRequest(BaseModel):
-    access_token: str = Field(..., description="OAuth access_token из Yandex SDK")
+    code: str | None = None
+    access_token: str | None = Field(None, description="OAuth access_token из Yandex SDK")
+    redirect_uri: str | None = None

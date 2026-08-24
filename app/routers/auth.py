@@ -45,6 +45,65 @@ from max_bot.bot import process_bot_started, process_callback, process_message
 
 router = APIRouter(tags=["Auth"])
 
+
+# --- ВСПОМОГАТЕЛЬНЫЙ МЕТОД ЯНДЕКС ID ---
+
+async def exchange_yandex_code_for_user_info(
+    code: str | None = None,
+    access_token: str | None = None,
+    redirect_uri: str | None = None,
+    is_mobile: bool = False
+) -> tuple[str | None, str | None, str | None, str | None]:
+    """
+    Обменивает code/access_token на данные профиля согласно документации Яндекс ID.
+    Для Android использует YANDEX_CLIENT_ID_ANDROID и YANDEX_CLIENT_SECRET_ANDROID.
+    Для Веб использует YANDEX_CLIENT_ID и YANDEX_CLIENT_SECRET.
+    Возвращает: (yandex_id, default_email, full_name, avatar_url)
+    """
+    client_id = YANDEX_CLIENT_ID_ANDROID if is_mobile else YANDEX_CLIENT_ID
+    client_secret = YANDEX_CLIENT_SECRET_ANDROID if is_mobile else YANDEX_CLIENT_SECRET
+
+    token_val = access_token
+
+    if code and not token_val:
+        payload = {
+            "grant_type": "authorization_code",
+            "code": code,
+            "client_id": client_id,
+            "client_secret": client_secret,
+        }
+        if redirect_uri:
+            payload["redirect_uri"] = redirect_uri.rstrip('/')
+
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            token_res = await client.post("https://oauth.yandex.ru/token", data=payload)
+            if token_res.is_success:
+                token_val = token_res.json().get("access_token")
+            else:
+                print(f"[YANDEX OAUTH ERROR] Code exchange failed ({client_id}): {token_res.status_code} - {token_res.text}")
+
+    if not token_val:
+        return None, None, None, None
+
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        prof_res = await client.get("https://login.yandex.ru/info", headers={"Authorization": f"OAuth {token_val}"})
+        if prof_res.is_success:
+            prof = prof_res.json()
+            target_uid = str(prof.get("id"))
+            emails = prof.get("emails") or []
+            target_email = prof.get("default_email") or (emails[0] if emails else None)
+            first_name = prof.get("first_name", "")
+            last_name = prof.get("last_name", "")
+            full_name = prof.get("real_name") or prof.get("display_name") or f"{first_name} {last_name}".strip()
+            avatar_id = prof.get("default_avatar_id")
+            avatar_url = f"https://avatars.yandex.net/get-yapic/{avatar_id}/islands-200" if avatar_id else None
+            return target_uid, target_email, full_name, avatar_url
+        else:
+            print(f"[YANDEX INFO ERROR] Failed: {prof_res.status_code} - {prof_res.text}")
+
+    return None, None, None, None
+
+
 # --- РЕГИСТРАЦИЯ И ВХОД ПО ЛОГИНУ/ПАРОЛЮ ---
 
 @router.post("/auth/register", response_model=UserOut, status_code=201)
@@ -202,18 +261,115 @@ async def webauthn_login_verify(data: WebAuthnLoginVerifyRequest, db: Session = 
     save_obj(db, RefreshToken(user_id=u.id, token_jti=jti, expires_at=exp))
     return TokenResponse(access_token=create_access_token(str(u.id), timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)), refresh_token=tok)
 
+# --- ЭНДПОИНТЫ ЯНДЕКС ID ---
+
+@router.post("/auth/yandex-mobile-login")
+async def yandex_mobile_login(data: YandexMobileLoginRequest, db: Session = Depends(get_db)):
+    """Вход через Яндекс ID для мобильного приложения (Android)"""
+    target_uid, target_email, full_name, avatar_url = await exchange_yandex_code_for_user_info(
+        code=data.code,
+        access_token=data.access_token,
+        redirect_uri=data.redirect_uri,
+        is_mobile=True
+    )
+
+    if not target_uid:
+        raise HTTPException(400, "Не удалось авторизоваться через Яндекс ID (Android)")
+
+    u = db.scalar(select(User).where(User.yandex_id == target_uid))
+    if not u and target_email:
+        u = db.scalar(select(User).where(User.email == target_email.lower()))
+        if u:
+            u.yandex_id = target_uid
+            u.is_email_verified = True
+            db.commit()
+
+    if not u:
+        return {
+            "register": True,
+            "provider": "yandex",
+            "uid": target_uid,
+            "email": target_email or "",
+            "full_name": full_name or ""
+        }
+
+    tok, jti, exp = create_refresh_token(str(u.id), timedelta(days=30))
+    save_obj(db, RefreshToken(user_id=u.id, token_jti=jti, expires_at=exp))
+    return TokenResponse(access_token=create_access_token(str(u.id), timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)), refresh_token=tok)
+
+@router.post("/auth/yandex-mobile-bind")
+async def yandex_mobile_bind(data: YandexMobileBindRequest, u: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Привязка аккаунта Яндекс ID для мобильного приложения (Android)"""
+    target_uid, target_email, full_name, avatar_url = await exchange_yandex_code_for_user_info(
+        code=data.code,
+        access_token=data.access_token,
+        redirect_uri=data.redirect_uri,
+        is_mobile=True
+    )
+
+    if not target_uid:
+        raise HTTPException(400, "Не удалось привязать Яндекс ID (Android)")
+
+    existing = db.scalar(select(User).where(User.yandex_id == target_uid, User.id != u.id))
+    if existing:
+        raise HTTPException(400, "Этот аккаунт Яндекс ID уже привязан к другому пользователю")
+
+    u.yandex_id = target_uid
+    db.commit()
+    return {"status": "ok", "yandex_id": target_uid, "full_name": u.full_name or u.login}
+
+@router.post("/auth/yandex-bind")
+async def yandex_bind(data: YandexBindRequest, u: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Привязка аккаунта Яндекс ID для Веб-сайта"""
+    target_uid, target_email, full_name, avatar_url = await exchange_yandex_code_for_user_info(
+        code=data.code,
+        access_token=data.access_token,
+        redirect_uri=data.redirect_uri,
+        is_mobile=False
+    )
+
+    if not target_uid:
+        raise HTTPException(400, "Не удалось привязать Яндекс ID")
+
+    existing = db.scalar(select(User).where(User.yandex_id == target_uid, User.id != u.id))
+    if existing:
+        raise HTTPException(400, "Этот аккаунт Яндекс ID уже привязан к другому пользователю")
+
+    u.yandex_id = target_uid
+    db.commit()
+    return {"status": "ok", "yandex_id": target_uid, "full_name": u.full_name or u.login}
+
+@router.get("/auth/oauth/yandex/callback")
+async def yandex_oauth_callback(code: str = Query(...), state: str | None = Query(None), db: Session = Depends(get_db)):
+    """Обработчик редиректа от Яндекс ID"""
+    backend_base = os.getenv('BACKEND_URL', 'https://nikelpoint-backend.onrender.com').rstrip('/')
+    callback_url = f"{backend_base}/auth/oauth/yandex/callback"
+
+    target_uid, target_email, full_name, avatar_url = await exchange_yandex_code_for_user_info(
+        code=code, redirect_uri=callback_url, is_mobile=True
+    )
+    if not target_uid:
+        target_uid, target_email, full_name, avatar_url = await exchange_yandex_code_for_user_info(
+            code=code, redirect_uri=callback_url, is_mobile=False
+        )
+
+    redirect_url = f"nikelpoint://oauth?code={code}&uid={target_uid or ''}&email={target_email or ''}"
+    return HTMLResponse(content=f"<script>window.location.href='{redirect_url}';</script>", status_code=200)
+
 # --- OAUTH ЛОГИН И СВЯЗЫВАНИЕ ---
 
 @router.post("/auth/oauth-login")
 async def oauth_login(data: OAuthLoginRequest, db: Session = Depends(get_db)):
     u, target_uid, target_email = None, data.uid, data.email
-    if data.provider == "yandex" and data.code:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            token_res = await client.post("https://oauth.yandex.ru/token", data={"grant_type": "authorization_code", "code": data.code, "client_id": YANDEX_CLIENT_ID, "client_secret": YANDEX_CLIENT_SECRET, "redirect_uri": (data.redirect_uri or "").rstrip('/')})
-            if token_res.is_success:
-                prof = (await client.get("https://login.yandex.ru/info", headers={"Authorization": f"OAuth {token_res.json().get('access_token')}"})).json()
-                target_uid = str(prof.get("id"))
-                target_email = prof.get("default_email")
+
+    if data.provider in ("yandex", "yandex_android") and (data.code or data.access_token):
+        is_mobile = data.is_mobile or data.provider == "yandex_android"
+        target_uid, target_email, full_name, avatar_url = await exchange_yandex_code_for_user_info(
+            code=data.code,
+            access_token=data.access_token,
+            redirect_uri=data.redirect_uri,
+            is_mobile=is_mobile
+        )
 
     if data.provider == "vk" and data.code:
         target_uid, target_email = await exchange_vk_code_for_user_info(data.code, data.code_verifier, data.device_id, data.redirect_uri or "", data.state)
@@ -225,7 +381,7 @@ async def oauth_login(data: OAuthLoginRequest, db: Session = Depends(get_db)):
     if not target_uid:
         return {"register": True, "provider": data.provider, "uid": None, "email": ""}
 
-    attr_map = {"yandex": User.yandex_id, "vk": User.vk_id, "telegram": User.telegram_id, "google": User.google_id, "mailru": User.mailru_id}
+    attr_map = {"yandex": User.yandex_id, "yandex_android": User.yandex_id, "vk": User.vk_id, "telegram": User.telegram_id, "google": User.google_id, "mailru": User.mailru_id}
     if attr := attr_map.get(data.provider):
         u = db.scalar(select(User).where(attr == target_uid))
 

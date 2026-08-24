@@ -1049,7 +1049,7 @@ from app.core.security import (
 )
 from app.models.user import User, RefreshToken, PasswordResetToken, MaxAuthSession, UserBiometric
 from app.models.shift import Shift
-from app.models.common import StandaloneFine  # 👈 ИСПРАВЛЕННЫЙ ИМПОРТ
+from app.models.common import StandaloneFine, SeasonalPrize
 from app.schemas.auth import (
     TokenResponse, LoginRequest, AdminLoginRequest, VerifyPinRequest, SetPinCodeRequest,
     SendPinResetCodeRequest, ResetPinCodeRequest, SendCodeRequest, VerifyCodeRequest,
@@ -1060,11 +1060,12 @@ from app.schemas.auth import (
 )
 from app.schemas.user import UserOut, UpdateTimezoneRequest
 from app.services.telegram import (
-    upload_registration_docs_to_telegram, verify_telegram_id_token, exchange_vk_code_for_user_info
+    upload_registration_docs_to_telegram, verify_telegram_id_token, exchange_vk_code_for_user_info, file_url
 )
 from app.services.email import send_email_via_mailersend
 from app.services.push import add_notification
 from app.services.shift_tasks import get_safe_tz
+from app.routers.users import fetch_users_with_stats
 from max_bot.bot import process_bot_started, process_callback, process_message
 
 router = APIRouter(tags=["Auth"])
@@ -1341,23 +1342,55 @@ def max_login_associate(data: MaxAssociateRequest, x_bot_key: str = Header(""), 
 @router.get("/auth/profile-by-phone/{phone}", response_model=UserOut)
 def get_profile_by_phone(phone: str, x_bot_key: str = Header(""), db: Session = Depends(get_db)):
     tg_guard(x_bot_key)
-    return get_or_404(db, User, db.scalar(select(User.id).where(User.phone == re.sub(r"\D", "", phone))))
+    u = get_or_404(db, User, db.scalar(select(User.id).where(User.phone == re.sub(r"\D", "", phone))))
+    return fetch_users_with_stats(db, [u])[0]
 
 @router.get("/auth/max/profile/{max_id}", response_model=UserOut)
 def get_max_profile(max_id: str, x_bot_key: str = Header(""), db: Session = Depends(get_db)):
     tg_guard(x_bot_key)
-    return get_or_404(db, User, db.scalar(select(User.id).where(User.max_id == max_id)))
+    u = get_or_404(db, User, db.scalar(select(User.id).where(User.max_id == max_id)))
+    return fetch_users_with_stats(db, [u])[0]
 
 @router.get("/auth/max/shifts/{max_id}")
 def get_max_shifts(max_id: str, x_bot_key: str = Header(""), db: Session = Depends(get_db)):
     tg_guard(x_bot_key)
     u = get_or_404(db, User, db.scalar(select(User.id).where(User.max_id == max_id)))
     tz = get_safe_tz(u.timezone or "Europe/Moscow")
-    return [{
-        "id": s.id, "pvz": s.pvz_name, "date": s.start_time.astimezone(tz).strftime("%d.%m.%Y") if s.start_time else "-",
-        "start": s.start_time.astimezone(tz).strftime("%H:%M") if s.start_time else "-",
-        "end": s.end_time.astimezone(tz).strftime("%H:%M") if s.end_time else "-", "income": s.income, "status": s.status
-    } for s in db.scalars(select(Shift).where(Shift.user_id == u.id).order_by(Shift.start_time.desc())).all()]
+    shifts = db.scalars(select(Shift).where(Shift.user_id == u.id).order_by(Shift.start_time.desc())).all()
+    out = []
+    for s in shifts:
+        local_start = s.start_time.astimezone(tz) if s.start_time else None
+        local_end = s.end_time.astimezone(tz) if s.end_time else None
+        t_hours = round((s.end_time - s.start_time).total_seconds() / 3600.0, 2) if (s.end_time and s.start_time) else 0.0
+        out.append({
+            "id": s.id,
+            "pvz": s.pvz_name,
+            "date": local_start.strftime("%d.%m.%Y") if local_start else "-",
+            "start": local_start.strftime("%H:%M") if local_start else "-",
+            "end": local_end.strftime("%H:%M") if local_end else "-",
+            "start_time": s.start_time.isoformat() if s.start_time else None,
+            "end_time": s.end_time.isoformat() if s.end_time else None,
+            "income": s.income,
+            "status": s.status,
+            "shift_role": s.shift_role,
+            "rating": s.rating,
+            "box_count": s.box_count,
+            "fine_amount": s.fine_amount,
+            "fine_reason": s.fine_reason,
+            "next_staff_name": s.next_staff_name,
+            "next_staff_phone": s.next_staff_phone,
+            "total_hours": t_hours,
+            "pkg_mailka": s.pkg_mailka,
+            "pkg_medium": s.pkg_medium,
+            "pkg_large": s.pkg_large,
+            "tape": s.tape,
+            "re_16_25": s.re_16_25,
+            "re_25_40": s.re_25_40,
+            "re_30_40": s.re_30_40,
+            "re_50_60": s.re_50_60,
+            "re_70_80": s.re_70_80
+        })
+    return out
 
 @router.get("/auth/max/fines/{max_id}")
 def get_max_fines(max_id: str, x_bot_key: str = Header(""), db: Session = Depends(get_db)):
@@ -1367,6 +1400,27 @@ def get_max_fines(max_id: str, x_bot_key: str = Header(""), db: Session = Depend
     return [{
         "id": f.id, "amount": f.amount, "reason": f.reason, "created_at": f.created_at.astimezone(tz).strftime("%d.%m.%Y") if f.created_at else "-"
     } for f in db.scalars(select(StandaloneFine).where(StandaloneFine.user_id == u.id).order_by(StandaloneFine.created_at.desc())).all()]
+
+@router.get("/auth/max/prizes/{max_id}")
+def get_max_prizes(max_id: str, x_bot_key: str = Header(""), db: Session = Depends(get_db)):
+    tg_guard(x_bot_key)
+    u = get_or_404(db, User, db.scalar(select(User.id).where(User.max_id == max_id)))
+    tz = get_safe_tz(u.timezone or "Europe/Moscow")
+    prizes = db.scalars(
+        select(SeasonalPrize)
+        .where(SeasonalPrize.user_id == u.id)
+        .order_by(SeasonalPrize.created_at.desc())
+    ).all()
+    return [{
+        "id": p.id,
+        "amount": p.amount,
+        "season": p.season or "Премия",
+        "rank": p.rank or 0,
+        "congratulations": p.congratulations or "",
+        "reason": p.congratulations or "",
+        "created_at": p.created_at.astimezone(tz).strftime("%d.%m.%Y") if p.created_at else "-",
+        "date": p.created_at.astimezone(tz).strftime("%d.%m.%Y") if p.created_at else "-"
+    } for p in prizes]
 
 @router.post("/auth/max/update-timezone/{max_id}")
 def post_max_timezone(max_id: str, data: UpdateTimezoneRequest, x_bot_key: str = Header(""), db: Session = Depends(get_db)):
@@ -1447,18 +1501,49 @@ def bind_tg(data: TelegramBindRequest, db: Session = Depends(get_db)):
 @router.get("/auth/telegram/profile/{t_id}", response_model=UserOut)
 def tg_profile(t_id: str, x_bot_key: str = Header(""), db: Session = Depends(get_db)):
     tg_guard(x_bot_key)
-    return get_or_404(db, User, db.scalar(select(User.id).where(User.telegram_id == t_id)))
+    u = get_or_404(db, User, db.scalar(select(User.id).where(User.telegram_id == t_id)))
+    return fetch_users_with_stats(db, [u])[0]
 
 @router.get("/auth/telegram/shifts/{t_id}")
 def tg_shifts(t_id: str, x_bot_key: str = Header(""), db: Session = Depends(get_db)):
     tg_guard(x_bot_key)
     u = get_or_404(db, User, db.scalar(select(User.id).where(User.telegram_id == t_id)))
     tz = get_safe_tz(u.timezone or "Europe/Moscow")
-    return [{
-        "id": s.id, "pvz": s.pvz_name, "date": s.start_time.astimezone(tz).strftime("%d.%m.%Y") if s.start_time else "-",
-        "start": s.start_time.astimezone(tz).strftime("%H:%M") if s.start_time else "-",
-        "end": s.end_time.astimezone(tz).strftime("%H:%M") if s.end_time else "-", "income": s.income, "status": s.status
-    } for s in db.scalars(select(Shift).where(Shift.user_id == u.id).order_by(Shift.start_time.desc())).all()]
+    shifts = db.scalars(select(Shift).where(Shift.user_id == u.id).order_by(Shift.start_time.desc())).all()
+    out = []
+    for s in shifts:
+        local_start = s.start_time.astimezone(tz) if s.start_time else None
+        local_end = s.end_time.astimezone(tz) if s.end_time else None
+        t_hours = round((s.end_time - s.start_time).total_seconds() / 3600.0, 2) if (s.end_time and s.start_time) else 0.0
+        out.append({
+            "id": s.id,
+            "pvz": s.pvz_name,
+            "date": local_start.strftime("%d.%m.%Y") if local_start else "-",
+            "start": local_start.strftime("%H:%M") if local_start else "-",
+            "end": local_end.strftime("%H:%M") if local_end else "-",
+            "start_time": s.start_time.isoformat() if s.start_time else None,
+            "end_time": s.end_time.isoformat() if s.end_time else None,
+            "income": s.income,
+            "status": s.status,
+            "shift_role": s.shift_role,
+            "rating": s.rating,
+            "box_count": s.box_count,
+            "fine_amount": s.fine_amount,
+            "fine_reason": s.fine_reason,
+            "next_staff_name": s.next_staff_name,
+            "next_staff_phone": s.next_staff_phone,
+            "total_hours": t_hours,
+            "pkg_mailka": s.pkg_mailka,
+            "pkg_medium": s.pkg_medium,
+            "pkg_large": s.pkg_large,
+            "tape": s.tape,
+            "re_16_25": s.re_16_25,
+            "re_25_40": s.re_25_40,
+            "re_30_40": s.re_30_40,
+            "re_50_60": s.re_50_60,
+            "re_70_80": s.re_70_80
+        })
+    return out
 
 @router.get("/auth/telegram/fines/{t_id}")
 def tg_fines(t_id: str, x_bot_key: str = Header(""), db: Session = Depends(get_db)):
@@ -1468,6 +1553,27 @@ def tg_fines(t_id: str, x_bot_key: str = Header(""), db: Session = Depends(get_d
     return [{
         "id": f.id, "amount": f.amount, "reason": f.reason, "created_at": f.created_at.astimezone(tz).strftime("%d.%m.%Y") if f.created_at else "-"
     } for f in db.scalars(select(StandaloneFine).where(StandaloneFine.user_id == u.id).order_by(StandaloneFine.created_at.desc())).all()]
+
+@router.get("/auth/telegram/prizes/{t_id}")
+def tg_prizes(t_id: str, x_bot_key: str = Header(""), db: Session = Depends(get_db)):
+    tg_guard(x_bot_key)
+    u = get_or_404(db, User, db.scalar(select(User.id).where(User.telegram_id == t_id)))
+    tz = get_safe_tz(u.timezone or "Europe/Moscow")
+    prizes = db.scalars(
+        select(SeasonalPrize)
+        .where(SeasonalPrize.user_id == u.id)
+        .order_by(SeasonalPrize.created_at.desc())
+    ).all()
+    return [{
+        "id": p.id,
+        "amount": p.amount,
+        "season": p.season or "Премия",
+        "rank": p.rank or 0,
+        "congratulations": p.congratulations or "",
+        "reason": p.congratulations or "",
+        "created_at": p.created_at.astimezone(tz).strftime("%d.%m.%Y") if p.created_at else "-",
+        "date": p.created_at.astimezone(tz).strftime("%d.%m.%Y") if p.created_at else "-"
+    } for p in prizes]
 
 ================================================================================
 FILE: app\routers\files_apps.py
@@ -2582,9 +2688,10 @@ def fetch_users_with_stats(db: Session, users: List[User]) -> List[UserOut]:
     
     active_shift_user_ids = set(db.scalars(select(Shift.user_id).where(Shift.user_id.in_(user_ids), Shift.status == "active")).all())
 
+    # ВКЛЮЧАЕМ ВСЕ ПРЕМИИ В СТАТИСТИКУ
     prizes = db.scalars(
         select(SeasonalPrize).where(
-            SeasonalPrize.user_id.in_(user_ids), SeasonalPrize.rank > 0, SeasonalPrize.season != "Премия"
+            SeasonalPrize.user_id.in_(user_ids)
         ).order_by(SeasonalPrize.created_at.desc())
     ).all()
     
@@ -4076,7 +4183,7 @@ from max_utils import (
     get_months_from_shifts, filter_shifts_by_month, month_label, format_shift_details,
     build_salary_sheet, get_timezone_by_coords, update_profile_timezone,
     verify_contact_hash, extract_phone_from_vcf, bind_max_id_by_phone,
-    get_backend_session
+    get_backend_session, format_rubles
 )
 from max_keyboards import (
     main_menu_keyboard, site_keyboard, bind_keyboard, back_keyboard,
@@ -4181,7 +4288,10 @@ async def show_profile(user_id: int, mid: str = None) -> None:
         await send_or_edit_message_async(user_id, text, site_keyboard(), mid)
         return
 
-    await send_or_edit_message_async(user_id, format_profile(profile), profile_keyboard(), mid)
+    prizes = await fetch_prizes(str(user_id))
+    prizes_count = len(prizes) if prizes else len(profile.get("seasonal_prizes", []))
+
+    await send_or_edit_message_async(user_id, format_profile(profile, prizes_count=prizes_count), profile_keyboard(), mid)
 
 async def show_months_menu(user_id: int, mid: str = None) -> None:
     shifts = await fetch_shifts(str(user_id))
@@ -4298,17 +4408,17 @@ async def show_shift_detail(user_id: int, shift_id: str, month: str, page: int, 
 
 async def show_fine_detail(user_id: int, fine_id: int, page: int, mid: str = None) -> None:
     fines = await fetch_fines(str(user_id))
-    fine = next((f for f in fines if f["id"] == fine_id), None)
+    fine = next((f for f in fines if str(f.get("id")) == str(fine_id)), None)
 
     if not fine:
         await send_or_edit_message_async(user_id, "❌ Штраф не найден в системе.", None, mid)
         return
 
-    amount = int(fine.get("amount", 0) or fine.get("fine_amount", 0))
+    amount = float(fine.get("amount", 0) or fine.get("fine_amount", 0))
     text = (
         f"💸 <b>Штраф #{fine['id']}</b>\n"
         "━━━━━━━━━━━━━━━━━━━\n"
-        f"💰 <b>Сумма удержания:</b> {amount:,} ₽\n"
+        f"💰 <b>Сумма удержания:</b> {format_rubles(amount)}\n"
         f"📅 <b>Дата начисления:</b> {fine.get('created_at') or fine.get('date', '—')}\n"
         f"📝 <b>Причина:</b> <i>{fine.get('reason') or fine.get('fine_reason', '—')}</i>\n"
         "━━━━━━━━━━━━━━━━━━━\n"
@@ -4328,13 +4438,13 @@ async def show_fine_detail(user_id: int, fine_id: int, page: int, mid: str = Non
 
 async def show_prize_detail(user_id: int, prize_id: int, page: int, mid: str = None) -> None:
     prizes = await fetch_prizes(str(user_id))
-    prize = next((p for p in prizes if p["id"] == prize_id), None)
+    prize = next((p for p in prizes if str(p.get("id")) == str(prize_id)), None)
 
     if not prize:
         await send_or_edit_message_async(user_id, "❌ Премия не найдена в системе.", None, mid)
         return
 
-    amount = int(prize.get("amount", 0))
+    amount = float(prize.get("amount", 0))
     rank = prize.get("rank", 0)
     rank_str = f" (#{rank} место)" if rank > 0 else ""
     
@@ -4342,7 +4452,7 @@ async def show_prize_detail(user_id: int, prize_id: int, page: int, mid: str = N
         f"🏆 <b>Премия #{prize['id']}</b>\n"
         "━━━━━━━━━━━━━━━━━━━\n"
         f"🎉 <b>Категория:</b> {prize.get('season', 'Премия')}{rank_str}\n"
-        f"💰 <b>Размер премии:</b> +{amount:,} ₽\n"
+        f"💰 <b>Размер премии:</b> +{format_rubles(amount)}\n"
         f"📅 <b>Дата выплат:</b> {prize.get('created_at') or prize.get('date', '—')}\n"
         f"📝 <b>Повод / Поздравление:</b>\n<i>{prize.get('congratulations') or prize.get('reason', '—')}</i>\n"
         "━━━━━━━━━━━━━━━━━━━"
@@ -4753,7 +4863,6 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-# Настройка логирования
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s"
@@ -4780,7 +4889,7 @@ FILE: max_bot\max_keyboards.py
 ================================================================================
 
 from max_config import SITE_URL
-from max_utils import month_label
+from max_utils import month_label, format_rubles
 
 def make_inline_keyboard(buttons: list[list[dict]]) -> list[dict]:
     """Сборка нативной структуры inline_keyboard для MAX."""
@@ -4862,10 +4971,11 @@ def shifts_list_keyboard(
 
     for shift in shifts:
         date_short = ".".join(shift["date"].split(".")[:2]) if "date" in shift else "—"
+        income_str = format_rubles(shift.get('income', 0))
         buttons.append([
             {
                 "type": "callback",
-                "text": f"📅 {date_short} • {shift.get('pvz', 'ПВЗ')} • {int(shift.get('income', 0))} ₽",
+                "text": f"📅 {date_short} • {shift.get('pvz', 'ПВЗ')} • {income_str}",
                 "payload": f"shift_detail:{shift['id']}:{month}:{page}"
             }
         ])
@@ -4892,11 +5002,11 @@ def fines_list_keyboard(
 
     for fine in fines:
         location = fine.get("pvz_name") or "Вне смены"
-        amount = int(fine.get("amount", 0) or fine.get("fine_amount", 0))
+        amount_str = format_rubles(fine.get("amount", 0) or fine.get("fine_amount", 0))
         buttons.append([
             {
                 "type": "callback",
-                "text": f"💸 {location} • {amount:,} ₽",
+                "text": f"💸 {location} • {amount_str}",
                 "payload": f"fine_detail:{fine['id']}:{page}"
             }
         ])
@@ -4928,12 +5038,12 @@ def prizes_list_keyboard(
     buttons = []
 
     for prize in prizes:
-        amount = int(prize.get("amount", 0))
+        amount_str = format_rubles(prize.get("amount", 0))
         season_title = prize.get("season", "Премия")
         buttons.append([
             {
                 "type": "callback",
-                "text": f"🏆 {season_title} • +{amount:,} ₽",
+                "text": f"🏆 {season_title} • +{amount_str}",
                 "payload": f"prize_detail:{prize['id']}:{page}"
             }
         ])
@@ -5013,20 +5123,51 @@ STATUS_MAP = {
 _session = None
 
 def get_backend_session() -> aiohttp.ClientSession:
-    """Возвращает постоянную сессию для общения с FastAPI бэкендом."""
     global _session
     if _session is None or _session.closed:
         _session = aiohttp.ClientSession()
     return _session
 
 async def close_backend_session() -> None:
-    """Закрывает сессию при остановке приложения."""
     global _session
     if _session and not _session.closed:
         await _session.close()
 
+def format_rubles(val: Any) -> str:
+    """Форматирует число в финансовый вид рублей до сотых (например: 1 234,56 ₽)."""
+    try:
+        f_val = float(val or 0.0)
+        formatted = f"{f_val:,.2f}".replace(",", " ").replace(".", ",")
+        return f"{formatted} ₽"
+    except Exception:
+        return "0,00 ₽"
+
+def get_shift_hours(shift: dict) -> float:
+    """Извлекает или вычисляет количество отработанных часов в смене."""
+    if "total_hours" in shift and shift["total_hours"] is not None:
+        try:
+            val = float(shift["total_hours"])
+            if val > 0:
+                return val
+        except (ValueError, TypeError):
+            pass
+
+    start_str = str(shift.get("start") or "").strip()
+    end_str = str(shift.get("end") or "").strip()
+    if start_str and end_str and ":" in start_str and ":" in end_str:
+        try:
+            sh, sm = map(int, start_str.split(":")[:2])
+            eh, em = map(int, end_str.split(":")[:2])
+            duration = (eh * 60 + em) - (sh * 60 + sm)
+            if duration < 0:
+                duration += 1440
+            return round(duration / 60.0, 2)
+        except Exception:
+            pass
+
+    return 0.0
+
 def mask_card(card: Optional[str]) -> str:
-    """Форматирует маску карты в вид 0000 **** **** 0000."""
     digits = re.sub(r"\D", "", card or "")
     if len(digits) >= 16:
         return f"{digits[:4]} {digits[4:8]} {digits[8:12]} {digits[12:]}".replace(digits[4:12], "**** ****")
@@ -5035,70 +5176,45 @@ def mask_card(card: Optional[str]) -> str:
     return digits or "—"
 
 def format_phone(phone_str: Optional[str]) -> str:
-    """Форматирует телефонный номер к российскому стандарту +7 (XXX) XXX-XX-XX."""
-    if not phone_str:
-        return "—"
-    
+    if not phone_str: return "—"
     digits = re.sub(r"\D", "", phone_str)
-    if not digits:
-        return phone_str
-        
-    if len(digits) == 11 and digits.startswith(("7", "8")):
-        digits = digits[1:]
-    elif len(digits) > 11 and digits.startswith("7"):
-        digits = digits[-10:]
-        
-    if len(digits) == 10:
-        return f"+7 ({digits[0:3]}) {digits[3:6]}-{digits[6:8]}-{digits[8:10]}"
+    if not digits: return phone_str
+    if len(digits) == 11 and digits.startswith(("7", "8")): digits = digits[1:]
+    elif len(digits) > 11 and digits.startswith("7"): digits = digits[-10:]
+    if len(digits) == 10: return f"+7 ({digits[0:3]}) {digits[3:6]}-{digits[6:8]}-{digits[8:10]}"
     return phone_str
 
 def pluralize_boxes(count: int) -> str:
-    """Склонение слова 'коробка'."""
     n = abs(count) % 100
     n1 = n % 10
-    if 10 < n < 20:
-        return f"{count} коробок"
-    if n1 == 1:
-        return f"{count} коробка"
-    if 1 < n1 < 5:
-        return f"{count} коробки"
+    if 10 < n < 20: return f"{count} коробок"
+    if n1 == 1: return f"{count} коробка"
+    if 1 < n1 < 5: return f"{count} коробки"
     return f"{count} коробок"
 
 def parse_shift_date(raw_value: Any) -> Optional[date]:
-    if not raw_value:
-        return None
-
+    if not raw_value: return None
     value = str(raw_value).strip()
-    formats = (
-        "%Y-%m-%d", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M:%S.%f",
-        "%Y-%m-%d %H:%M:%S", "%d.%m.%Y", "%d.%m.%Y %H:%M:%S",
-    )
-
+    formats = ("%Y-%m-%d", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M:%S.%f", "%Y-%m-%d %H:%M:%S", "%d.%m.%Y", "%d.%m.%Y %H:%M:%S")
     for fmt in formats:
-        try:
-            return datetime.strptime(value.split("Z")[0].split("+")[0], fmt).date()
-        except ValueError:
-            pass
+        try: return datetime.strptime(value.split("Z")[0].split("+")[0], fmt).date()
+        except ValueError: pass
     return None
 
-def month_key(dt: date) -> str:
-    return f"{dt.year:04d}-{dt.month:02d}"
+def month_key(dt: date) -> str: return f"{dt.year:04d}-{dt.month:02d}"
 
 def month_label(month: str) -> str:
     try:
         year_str, month_str = month.split("-")
-        month_num = int(month_str)
-        return f"{MONTH_NAMES_RU.get(month_num, month_str)} {year_str}"
-    except Exception:
-        return month
+        return f"{MONTH_NAMES_RU.get(int(month_str), month_str)} {year_str}"
+    except Exception: return month
 
 def safe_value(value: Any, default: str = "—") -> str:
-    if value is None:
-        return default
+    if value is None: return default
     text = str(value).strip()
     return text if text else default
 
-def format_profile(user: dict) -> str:
+def format_profile(user: dict, prizes_count: int = 0) -> str:
     role_en = user.get('role', 'user')
     role_ru = ROLE_MAP.get(role_en, role_en)
     
@@ -5106,12 +5222,13 @@ def format_profile(user: dict) -> str:
     card_formatted = mask_card(user.get('card_number'))
 
     has_active = user.get('has_active_shift', False)
-    status_str = "🟢 На смене" if has_active else "⚪ Вне смены"
+    status_str = "🟢 На смене" if has_active else "⚪ Не работает"
 
     main_shifts = user.get('main_shifts_count', 0)
     add_shifts = user.get('additional_shifts_count', 0)
-    prizes_list = user.get('seasonal_prizes', [])
-    prizes_count = len(prizes_list) if isinstance(prizes_list, list) else 0
+    if prizes_count == 0:
+        p_list = user.get('seasonal_prizes', [])
+        prizes_count = len(p_list) if isinstance(p_list, list) else 0
 
     return (
         "👤 <b>Профиль сотрудника</b>\n"
@@ -5138,34 +5255,17 @@ def format_profile(user: dict) -> str:
 
 def verify_contact_hash(bot_token: str, vcf_info: str, received_hash: str) -> bool:
     clean_token = bot_token.replace("Bearer ", "").strip()
-    
     vcf_crlf = vcf_info.replace("\\r\\n", "\r\n")
-    if "\r\n" not in vcf_crlf and "\n" in vcf_crlf:
-        vcf_crlf = vcf_crlf.replace("\n", "\r\n")
-        
-    calculated_hash_crlf = hmac.new(
-        clean_token.encode('utf-8'),
-        vcf_crlf.encode('utf-8'),
-        hashlib.sha256
-    ).hexdigest()
-    
-    if hmac.compare_digest(calculated_hash_crlf, received_hash):
-        return True
-        
+    if "\r\n" not in vcf_crlf and "\n" in vcf_crlf: vcf_crlf = vcf_crlf.replace("\n", "\r\n")
+    calc_crlf = hmac.new(clean_token.encode('utf-8'), vcf_crlf.encode('utf-8'), hashlib.sha256).hexdigest()
+    if hmac.compare_digest(calc_crlf, received_hash): return True
     vcf_lf = vcf_info.replace("\\r\\n", "\n").replace("\r\n", "\n")
-    calculated_hash_lf = hmac.new(
-        clean_token.encode('utf-8'),
-        vcf_lf.encode('utf-8'),
-        hashlib.sha256
-    ).hexdigest()
-    
-    return hmac.compare_digest(calculated_hash_lf, received_hash)
+    calc_lf = hmac.new(clean_token.encode('utf-8'), vcf_lf.encode('utf-8'), hashlib.sha256).hexdigest()
+    return hmac.compare_digest(calc_lf, received_hash)
 
 def extract_phone_from_vcf(vcf_info: str) -> Optional[str]:
     match = re.search(r"TEL[^:]*:(?:\+)?(\d+)", vcf_info)
-    if match:
-        return re.sub(r"\D", "", match.group(1))
-    return None
+    return re.sub(r"\D", "", match.group(1)) if match else None
 
 async def fetch_profile(max_id: str) -> Optional[dict]:
     headers = {"X-Bot-Key": BOT_INTERNAL_KEY} if BOT_INTERNAL_KEY else {}
@@ -5173,10 +5273,8 @@ async def fetch_profile(max_id: str) -> Optional[dict]:
     session = get_backend_session()
     try:
         async with session.get(f"{BACKEND_URL}/auth/{prefix}/profile/{max_id}", headers=headers, timeout=5) as response:
-            if response.status == 200:
-                return await response.json()
-    except Exception as exc:
-        logger.error(f"fetch_profile error: {exc}")
+            if response.status == 200: return await response.json()
+    except Exception as exc: logger.error(f"fetch_profile error: {exc}")
     return None
 
 async def fetch_shifts(max_id: str) -> list:
@@ -5188,8 +5286,7 @@ async def fetch_shifts(max_id: str) -> list:
             if response.status == 200:
                 data = await response.json()
                 return data if isinstance(data, list) else []
-    except Exception as exc:
-        logger.error(f"fetch_shifts error: {exc}")
+    except Exception as exc: logger.error(f"fetch_shifts error: {exc}")
     return []
 
 async def fetch_fines(max_id: str) -> list:
@@ -5201,11 +5298,20 @@ async def fetch_fines(max_id: str) -> list:
             if response.status == 200:
                 data = await response.json()
                 return data if isinstance(data, list) else []
-    except Exception as exc:
-        logger.error(f"fetch_fines error: {exc}")
+    except Exception as exc: logger.error(f"fetch_fines error: {exc}")
     return []
 
 async def fetch_prizes(max_id: str) -> list:
+    headers = {"X-Bot-Key": BOT_INTERNAL_KEY} if BOT_INTERNAL_KEY else {}
+    prefix = "telegram" if REUSE_TELEGRAM_ENDPOINTS else "max"
+    session = get_backend_session()
+    try:
+        async with session.get(f"{BACKEND_URL}/auth/{prefix}/prizes/{max_id}", headers=headers, timeout=5) as response:
+            if response.status == 200:
+                data = await response.json()
+                if isinstance(data, list): return data
+    except Exception as exc: logger.error(f"fetch_prizes error: {exc}")
+
     profile = await fetch_profile(max_id)
     if profile and isinstance(profile.get("seasonal_prizes"), list):
         return profile.get("seasonal_prizes", [])
@@ -5216,76 +5322,47 @@ async def bind_max_id_by_phone(phone: str, max_id: str) -> Optional[dict]:
     payload = {"phone": phone, "telegram_id": max_id} if REUSE_TELEGRAM_ENDPOINTS else {"phone": phone, "max_id": max_id}
     route = "telegram-bind-phone" if REUSE_TELEGRAM_ENDPOINTS else "max-bind-phone"
     session = get_backend_session()
-    
     try:
         async with session.post(f"{BACKEND_URL}/auth/{route}", json=payload, headers=headers, timeout=5) as response:
             text_resp = await response.text()
             if response.status == 200:
-                try:
-                    return json.loads(text_resp)
-                except Exception as json_err:
-                    logger.error(f"[BACKEND BIND] Ошибка парсинга JSON: {json_err}")
-    except Exception as exc:
-        logger.error(f"[BACKEND BIND] Исключение: {exc}")
+                try: return json.loads(text_resp)
+                except Exception: pass
+    except Exception as exc: logger.error(f"[BACKEND BIND] error: {exc}")
     return None
 
 def get_months_from_shifts(shifts: list[dict]) -> list[str]:
     months = set()
     for shift in shifts:
         dt = parse_shift_date(shift.get("date") or shift.get("start_time"))
-        if dt:
-            months.add(month_key(dt))
+        if dt: months.add(month_key(dt))
     return sorted(months, reverse=True)
 
 def filter_shifts_by_month(shifts: list[dict], month: str) -> list[dict]:
-    result = []
-    for shift in shifts:
-        dt = parse_shift_date(shift.get("date") or shift.get("start_time"))
-        if dt and month_key(dt) == month:
-            result.append(shift)
-            
-    result.sort(
-        key=lambda item: (
-            parse_shift_date(item.get("date") or item.get("start_time")) or date.min,
-            safe_value(item.get("start")),
-        ),
-        reverse=True,
-    )
+    result = [s for s in shifts if (dt := parse_shift_date(s.get("date") or s.get("start_time"))) and month_key(dt) == month]
+    result.sort(key=lambda item: (parse_shift_date(item.get("date") or item.get("start_time")) or date.min, safe_value(item.get("start"))), reverse=True)
     return result
 
 def format_shift_details(shift: dict) -> str:
     raw_income = float(shift.get('income', 0.0) or 0.0)
     raw_fine = float(shift.get('fine_amount', 0.0) or 0.0)
-    
-    role_en = shift.get('shift_role') or "main_employee"
-    role_ru = SHIFT_ROLE_MAP.get(role_en, role_en)
-    
-    status_en = shift.get('status') or "closed"
-    status_ru = STATUS_MAP.get(status_en, status_en)
-    
-    box_count_val = int(shift.get('box_count', 0) or 0)
-    box_text = pluralize_boxes(box_count_val)
-    
-    next_phone_raw = shift.get('next_staff_phone')
-    next_phone_formatted = format_phone(next_phone_raw) if next_phone_raw else "—"
+    role_ru = SHIFT_ROLE_MAP.get(shift.get('shift_role') or "main_employee", "Основной сотрудник")
+    status_ru = STATUS_MAP.get(shift.get('status') or "closed", "Закрыта")
+    box_text = pluralize_boxes(int(shift.get('box_count', 0) or 0))
+    next_phone_formatted = format_phone(shift.get('next_staff_phone'))
 
     text = (
         f"📅 <b>Детали смены: {safe_value(shift.get('date'))}</b>\n"
         "━━━━━━━━━━━━━━━━━━━\n"
         f"🏢 <b>ПВЗ:</b> {safe_value(shift.get('pvz'))}\n"
         f"🕒 <b>Время работы:</b> {safe_value(shift.get('start'))} - {safe_value(shift.get('end'))}\n"
-        f"⏱ <b>Всего часов:</b> {safe_value(shift.get('total_hours'), '0')} ч.\n"
+        f"⏱ <b>Всего часов:</b> {get_shift_hours(shift)} ч.\n"
         f"💼 <b>Должность:</b> {role_ru}\n"
         f"📌 <b>Статус:</b> {status_ru}\n\n"
-        f"💰 <b>Заработано:</b> {raw_income:,.2f} ₽\n"
+        f"💰 <b>Заработано:</b> {format_rubles(raw_income)}\n"
     )
-    
     if raw_fine > 0:
-        total_payout = raw_income - raw_fine
-        text += (
-            f"💸 <b>Штрафы:</b> {raw_fine:,.2f} ₽\n"
-            f"💵 <b>Итоговая сумма:</b> {total_payout:,.2f} ₽\n"
-        )
+        text += f"💸 <b>Штрафы:</b> {format_rubles(raw_fine)}\n💵 <b>Итоговая сумма:</b> {format_rubles(raw_income - raw_fine)}\n"
         
     text += (
         "\n📦 <b>Дополнительная информация</b>\n"
@@ -5302,59 +5379,38 @@ def format_shift_details(shift: dict) -> str:
 
 def build_salary_sheet(shifts: list[dict], fines: list[dict], prizes: list[dict], period_type: str) -> str:
     now = datetime.now()
-
     if period_type == "current":
         start_date = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-        if now.month == 12:
-            end_date = datetime(now.year + 1, 1, 1) - timedelta(days=1)
-        else:
-            end_date = datetime(now.year, now.month + 1, 1) - timedelta(days=1)
+        end_date = (datetime(now.year + 1, 1, 1) if now.month == 12 else datetime(now.year, now.month + 1, 1)) - timedelta(days=1)
         title = "💰 <b>Текущий расчетный период</b>"
     else:
-        if now.month == 1:
-            start_date = datetime(now.year - 1, 12, 1)
-            end_date = datetime(now.year, now.month, 1) - timedelta(days=1)
-        else:
-            start_date = datetime(now.year, now.month - 1, 1)
-            end_date = datetime(now.year, now.month, 1) - timedelta(days=1)
+        start_date = datetime(now.year - 1, 12, 1) if now.month == 1 else datetime(now.year, now.month - 1, 1)
+        end_date = datetime(now.year, now.month, 1) - timedelta(days=1)
         title = "📋 <b>Предыдущий расчетный период</b>"
 
-    total_income = 0.0
-    total_fines = 0
-    total_prizes = 0
-    total_hours = 0.0
-    shifts_count = 0
-
-    start_d = start_date.date()
-    end_d = end_date.date()
-
+    total_income, total_fines, total_prizes, total_hours, shifts_count = 0.0, 0.0, 0.0, 0.0, 0
+    start_d, end_d = start_date.date(), end_date.date()
     standalone_shift_ids = set()
 
     for fine in fines:
         fine_date = parse_shift_date(fine.get("created_at") or fine.get("date"))
-        if not fine_date: continue
-        if start_d <= fine_date <= end_d:
-            total_fines += int(fine.get("amount", 0) or fine.get("fine_amount", 0) or 0)
-            s_id = fine.get("shift_id")
-            if s_id: standalone_shift_ids.add(int(s_id))
+        if fine_date and start_d <= fine_date <= end_d:
+            total_fines += float(fine.get("amount", 0) or fine.get("fine_amount", 0) or 0)
+            if s_id := fine.get("shift_id"): standalone_shift_ids.add(int(s_id))
 
     for prize in prizes:
         prize_date = parse_shift_date(prize.get("created_at") or prize.get("date"))
-        if not prize_date: continue
-        if start_d <= prize_date <= end_d:
-            total_prizes += int(prize.get("amount", 0) or prize.get("prize_amount", 0) or 0)
+        if prize_date and start_d <= prize_date <= end_d:
+            total_prizes += float(prize.get("amount", 0) or prize.get("prize_amount", 0) or 0)
 
     for shift in shifts:
         shift_date = parse_shift_date(shift.get("date") or shift.get("start_time"))
-        if not shift_date: continue
-        if start_d <= shift_date <= end_d:
+        if shift_date and start_d <= shift_date <= end_d:
             total_income += float(shift.get("income", 0.0) or 0.0)
-            total_hours += float(shift.get("total_hours", 0.0) or 0.0)
+            total_hours += get_shift_hours(shift)
             shifts_count += 1
-            
-            s_id = shift.get("id")
-            if not (s_id and int(s_id) in standalone_shift_ids):
-                total_fines += int(shift.get("fine_amount", 0) or 0)
+            if not (s_id := shift.get("id")) or int(s_id) not in standalone_shift_ids:
+                total_fines += float(shift.get("fine_amount", 0) or 0)
 
     payout = total_income + total_prizes - total_fines
 
@@ -5365,12 +5421,12 @@ def build_salary_sheet(shifts: list[dict], fines: list[dict], prizes: list[dict]
         f"📊 <b>Количество смен:</b> {shifts_count}\n"
         f"⏱ <b>Отработанные часы:</b> {round(total_hours, 2)} ч.\n\n"
         "💵 <b>Финансовые показатели:</b>\n"
-        f"• Начисления за смены: +{total_income:,.2f} ₽\n"
-        f"• Премии и поощрения: +{total_prizes:,} ₽\n"
-        f"• Выписанные штрафы: -{total_fines:,} ₽\n"
+        f"• Начисления за смены: +{format_rubles(total_income)}\n"
+        f"• Премии и поощрения: +{format_rubles(total_prizes)}\n"
+        f"• Выписанные штрафы: -{format_rubles(total_fines)}\n"
         "━━━━━━━━━━━━━━━━━━━\n"
         "✅ <b>К выплате (итого):</b>\n"
-        f"👉 <b>{payout:,.2f} ₽</b>"
+        f"👉 <b>{format_rubles(payout)}</b>"
     )
 
 async def get_timezone_by_coords(lat: float, lon: float) -> Optional[str]:
@@ -5378,11 +5434,8 @@ async def get_timezone_by_coords(lat: float, lon: float) -> Optional[str]:
     session = get_backend_session()
     try:
         async with session.get(url, timeout=5) as response:
-            if response.status == 200:
-                data = await response.json()
-                return data.get("timeZone")
-    except Exception as e:
-        logger.error(f"Error fetching timezone by coordinates: {e}")
+            if response.status == 200: return (await response.json()).get("timeZone")
+    except Exception as e: logger.error(f"Error fetching timezone: {e}")
     return None
 
 async def update_profile_timezone(max_id: str, tz_name: str) -> bool:
@@ -5390,15 +5443,9 @@ async def update_profile_timezone(max_id: str, tz_name: str) -> bool:
     prefix = "telegram" if REUSE_TELEGRAM_ENDPOINTS else "max"
     session = get_backend_session()
     try:
-        async with session.post(
-            f"{BACKEND_URL}/auth/{prefix}/update-timezone/{max_id}",
-            json={"timezone": tz_name},
-            headers=headers,
-            timeout=5
-        ) as response:
+        async with session.post(f"{BACKEND_URL}/auth/{prefix}/update-timezone/{max_id}", json={"timezone": tz_name}, headers=headers, timeout=5) as response:
             return response.status == 200
-    except Exception as exc:
-        logger.error(f"update_profile_timezone error: {exc}")
+    except Exception as exc: logger.error(f"update_profile_timezone error: {exc}")
     return False
 
 ================================================================================
@@ -5414,14 +5461,15 @@ from aiogram.exceptions import TelegramBadRequest
 
 from config import bot, dp, SHIFTS_PER_PAGE, BACKEND_URL, BOT_INTERNAL_KEY, logger
 from utils import (
-    fetch_profile, fetch_shifts, format_profile, safe_value,
-    get_months_from_shifts, filter_shifts_by_month, month_label, format_shift_details, build_salary_sheet, fetch_fines,
-    get_timezone_by_coords, update_profile_timezone 
+    fetch_profile, fetch_shifts, fetch_fines, fetch_prizes, format_profile, safe_value,
+    get_months_from_shifts, filter_shifts_by_month, month_label, format_shift_details,
+    build_salary_sheet, get_timezone_by_coords, update_profile_timezone, format_rubles
 )
 from keyboards import (
     main_menu_keyboard, site_keyboard, bind_keyboard, back_keyboard,
     profile_keyboard, months_keyboard, shift_detail_keyboard, shifts_list_keyboard,
-    salary_period_keyboard, fines_list_keyboard, fine_detail_keyboard, request_location_keyboard
+    salary_period_keyboard, fines_list_keyboard, fine_detail_keyboard,
+    prizes_list_keyboard, prize_detail_keyboard, request_location_keyboard
 )
 
 async def render_target(
@@ -5548,6 +5596,35 @@ async def show_fines_list(target: types.Message | types.CallbackQuery, page: int
         fines_list_keyboard(page_items, page, total_pages)
     )
 
+async def show_prizes_list(target: types.Message | types.CallbackQuery, page: int = 0) -> None:
+    telegram_id = str(target.from_user.id)
+    prizes = await fetch_prizes(telegram_id)
+
+    if not prizes:
+        text = "🏆 <b>Ваши премии и поощрения</b>\n\nУ вас пока нет зафиксированных наград или премий."
+        await render_target(target, text, back_keyboard())
+        return
+
+    PRIZES_PER_PAGE = 5
+    total_pages = ceil(len(prizes) / PRIZES_PER_PAGE)
+    page = max(0, min(page, total_pages - 1))
+
+    start = page * PRIZES_PER_PAGE
+    end = start + PRIZES_PER_PAGE
+    page_items = prizes[start:end]
+
+    text = (
+        "🏆 <b>Ваши премии и награды</b>\n"
+        "Выберите премию для отображения деталей начисления:\n\n"
+        f"📄 Страница {page + 1} из {total_pages}"
+    )
+
+    await render_target(
+        target,
+        text,
+        prizes_list_keyboard(page_items, page, total_pages)
+    )
+
 # === HANDLERS ===
 
 @dp.message(CommandStart())
@@ -5575,6 +5652,10 @@ async def shifts_command(message: types.Message):
 async def fines_command(message: types.Message):
     await show_fines_list(message, 0)
 
+@dp.message(Command("prizes"))
+async def prizes_command(message: types.Message):
+    await show_prizes_list(message, 0)
+
 @dp.callback_query(F.data == "my_profile")
 async def my_profile(callback: types.CallbackQuery):
     await show_profile(callback)
@@ -5587,6 +5668,10 @@ async def my_shifts(callback: types.CallbackQuery):
 async def my_fines(callback: types.CallbackQuery):
     await show_fines_list(callback, 0)
 
+@dp.callback_query(F.data == "my_prizes")
+async def my_prizes(callback: types.CallbackQuery):
+    await show_prizes_list(callback, 0)
+
 @dp.callback_query(F.data.startswith("fines_page:"))
 async def fines_page(callback: types.CallbackQuery):
     try:
@@ -5595,6 +5680,15 @@ async def fines_page(callback: types.CallbackQuery):
         await callback.answer("Ошибка перелистывания страниц", show_alert=True)
         return
     await show_fines_list(callback, page)
+
+@dp.callback_query(F.data.startswith("prizes_page:"))
+async def prizes_page(callback: types.CallbackQuery):
+    try:
+        page = int(callback.data.split(":")[1])
+    except ValueError:
+        await callback.answer("Ошибка перелистывания страниц", show_alert=True)
+        return
+    await show_prizes_list(callback, page)
 
 @dp.callback_query(F.data == "back_to_start")
 async def back_to_start(callback: types.CallbackQuery):
@@ -5697,29 +5791,28 @@ async def fine_detail_handler(callback: types.CallbackQuery):
 
     telegram_id = str(callback.from_user.id)
     fines = await fetch_fines(telegram_id)
-    fine = next((f for f in fines if f["id"] == fine_id), None)
+    fine = next((f for f in fines if str(f.get("id")) == str(fine_id)), None)
 
     if not fine:
         await callback.answer("Штраф не найден в системе", show_alert=True)
         return
 
-    location = fine.get("pvz_name") or "Вне смены"
-    amount = int(fine.get("amount", 0))
+    amount = float(fine.get("amount", 0) or fine.get("fine_amount", 0))
 
     text = (
         f"💸 <b>Штраф #{fine['id']}</b>\n"
         "━━━━━━━━━━━━━━━━━━━━━━━━\n"
-        f"💰 <b>Сумма удержания:</b> {amount:,} ₽\n"
-        f"📅 <b>Дата начисления:</b> {fine['created_at']}\n"
-        f"📝 <b>Причина:</b> <i>{fine['reason']}</i>\n"
+        f"💰 <b>Сумма удержания:</b> {format_rubles(amount)}\n"
+        f"📅 <b>Дата начисления:</b> {fine.get('created_at') or fine.get('date', '—')}\n"
+        f"📝 <b>Причина:</b> <i>{fine.get('reason') or fine.get('fine_reason', '—')}</i>\n"
         "━━━━━━━━━━━━━━━━━━━━━━━━\n"
         "📌 <b>Детализация привязки:</b>\n"
     )
     if fine.get("shift_id"):
         text += (
             f"• Тип: Смена на ПВЗ\n"
-            f"• Пункт: {fine['pvz_name']}\n"
-            f"• Смена от: {fine['shift_date']}\n"
+            f"• Пункт: {fine.get('pvz_name', 'ПВЗ')}\n"
+            f"• Смена от: {fine.get('shift_date', '—')}\n"
         )
     else:
         text += "• Тип: Начислено вне рабочей смены\n"
@@ -5727,6 +5820,40 @@ async def fine_detail_handler(callback: types.CallbackQuery):
     text += "━━━━━━━━━━━━━━━━━━━━━━━━"
 
     await render_target(callback, text, fine_detail_keyboard(page))
+
+@dp.callback_query(F.data.startswith("prize_detail:"))
+async def prize_detail_handler(callback: types.CallbackQuery):
+    try:
+        _, prize_id_str, page_str = callback.data.split(":")
+        prize_id = int(prize_id_str)
+        page = int(page_str)
+    except Exception:
+        await callback.answer("Ошибка параметров детализации", show_alert=True)
+        return
+
+    telegram_id = str(callback.from_user.id)
+    prizes = await fetch_prizes(telegram_id)
+    prize = next((p for p in prizes if str(p.get("id")) == str(prize_id)), None)
+
+    if not prize:
+        await callback.answer("Премия не найдена в системе", show_alert=True)
+        return
+
+    amount = float(prize.get("amount", 0))
+    rank = prize.get("rank", 0)
+    rank_str = f" (#{rank} место)" if rank > 0 else ""
+
+    text = (
+        f"🏆 <b>Премия #{prize['id']}</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"🎉 <b>Категория:</b> {prize.get('season', 'Премия')}{rank_str}\n"
+        f"💰 <b>Размер премии:</b> +{format_rubles(amount)}\n"
+        f"📅 <b>Дата выплат:</b> {prize.get('created_at') or prize.get('date', '—')}\n"
+        f"📝 <b>Повод / Поздравление:</b>\n<i>{prize.get('congratulations') or prize.get('reason', '—')}</i>\n"
+        "━━━━━━━━━━━━━━━━━━━━━━━━"
+    )
+
+    await render_target(callback, text, prize_detail_keyboard(page))
 
 @dp.callback_query(F.data == "salary_sheet")
 async def salary_sheet_menu(callback: types.CallbackQuery):
@@ -5743,16 +5870,17 @@ async def salary_period(callback: types.CallbackQuery):
 
     shifts = await fetch_shifts(telegram_id)
     fines = await fetch_fines(telegram_id)
+    prizes = await fetch_prizes(telegram_id)
 
-    if not shifts:
+    if not shifts and not prizes:
         await render_target(
             callback,
-            "❌ <b>Данные не найдены</b>\n\nЗа выбранный период рабочие смены в системе отсутствуют.",
+            "❌ <b>Данные не найдены</b>\n\nЗа выбранный период рабочие смены и начисления отсутствуют.",
             back_keyboard("salary_sheet")
         )
         return
 
-    text = build_salary_sheet(shifts, fines, period_type)
+    text = build_salary_sheet(shifts, fines, prizes, period_type)
     await render_target(callback, text, back_keyboard("salary_sheet"))
 
 @dp.callback_query(F.data == "update_timezone_gps")
@@ -5783,7 +5911,6 @@ async def handle_user_location(message: types.Message):
         )
         return
 
-    # Записываем определенную таймзону в БД профиля
     success = await update_profile_timezone(str(message.from_user.id), detected_tz)
     
     if success:
@@ -5825,17 +5952,19 @@ logging.basicConfig(
 )
 logger = logging.getLogger("telegram_bot")
 
-BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
+BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 BACKEND_URL = os.getenv("BACKEND_URL", "https://nikelpoint-backend.onrender.com").rstrip("/")
 PROXY_URL = os.getenv("TELEGRAM_PROXY")
 BOT_INTERNAL_KEY = os.getenv("INTERNAL_BOT_KEY", "")
 SITE_URL = os.getenv("SITE_URL", "https://nikelpoint-frontend.vercel.app")
 
+# Пагинация для списков в боте
 SHIFTS_PER_PAGE = 5
+FINES_PER_PAGE = 5
+PRIZES_PER_PAGE = 5
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
-
 
 ================================================================================
 FILE: telegram_bot\keyboards.py
@@ -5844,15 +5973,16 @@ FILE: telegram_bot\keyboards.py
 from aiogram import types
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from config import SITE_URL
-from utils import month_label
+from utils import month_label, format_rubles
 
 def main_menu_keyboard() -> types.InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
     builder.button(text="👤 Мой профиль", callback_data="my_profile")
     builder.button(text="📅 Мои смены", callback_data="my_shifts")
     builder.button(text="💸 Мои штрафы", callback_data="my_fines")
+    builder.button(text="🏆 Мои премии", callback_data="my_prizes")
     builder.button(text="💰 Расчётный лист", callback_data="salary_sheet")
-    builder.adjust(1)
+    builder.adjust(1, 1, 2, 1)
     return builder.as_markup()
 
 def site_keyboard() -> types.InlineKeyboardMarkup:
@@ -5875,6 +6005,7 @@ def back_keyboard(callback_data: str = "back_to_start") -> types.InlineKeyboardM
 def profile_keyboard() -> types.InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
     builder.button(text="🌐 Открыть сайт", url=SITE_URL)
+    builder.button(text="📍 Обновить пояс по GPS", callback_data="update_timezone_gps")
     builder.button(text="⬅️ Назад", callback_data="back_to_start")
     builder.adjust(1)
     return builder.as_markup()
@@ -5889,10 +6020,7 @@ def months_keyboard(months: list[str]) -> types.InlineKeyboardMarkup:
 
 def shift_detail_keyboard(month: str, page: int) -> types.InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
-    builder.button(
-        text="⬅️ К списку смен",
-        callback_data=f"shifts_page:{month}:{page}"
-    )
+    builder.button(text="⬅️ К списку смен", callback_data=f"shifts_page:{month}:{page}")
     return builder.as_markup()
 
 def shifts_list_keyboard(
@@ -5904,9 +6032,10 @@ def shifts_list_keyboard(
     builder = InlineKeyboardBuilder()
 
     for shift in shifts:
-        date_short = ".".join(shift["date"].split(".")[:2])
+        date_short = ".".join(shift["date"].split(".")[:2]) if "date" in shift else "—"
+        income_fmt = format_rubles(shift.get('income', 0))
         builder.button(
-            text=f"📅 {date_short} • {shift['pvz']} • {int(shift['income'])} ₽",
+            text=f"📅 {date_short} • {shift.get('pvz', 'ПВЗ')} • {income_fmt}",
             callback_data=f"shift_detail:{shift['id']}:{month}:{page}"
         )
     builder.adjust(1)
@@ -5937,9 +6066,9 @@ def fines_list_keyboard(
 
     for fine in fines:
         location = fine.get("pvz_name") or "Вне смены"
-        amount = int(fine.get("amount", 0))
+        amount_fmt = format_rubles(fine.get("amount", 0) or fine.get("fine_amount", 0))
         builder.button(
-            text=f"💸 {location} • {amount:,} ₽",
+            text=f"💸 {location} • {amount_fmt}",
             callback_data=f"fine_detail:{fine['id']}:{page}"
         )
     builder.adjust(1)
@@ -5966,6 +6095,44 @@ def fine_detail_keyboard(page: int) -> types.InlineKeyboardMarkup:
     builder.button(text="⬅️ К списку штрафов", callback_data=f"fines_page:{page}")
     return builder.as_markup()
 
+def prizes_list_keyboard(
+    prizes: list[dict],
+    page: int,
+    total_pages: int
+) -> types.InlineKeyboardMarkup:
+    builder = InlineKeyboardBuilder()
+
+    for prize in prizes:
+        amount_fmt = format_rubles(prize.get("amount", 0))
+        season_title = prize.get("season", "Премия")
+        builder.button(
+            text=f"🏆 {season_title} • +{amount_fmt}",
+            callback_data=f"prize_detail:{prize['id']}:{page}"
+        )
+    builder.adjust(1)
+
+    nav_builder = InlineKeyboardBuilder()
+    if page > 0:
+        nav_builder.button(text="⬅️ Назад", callback_data=f"prizes_page:{page - 1}")
+    if page < total_pages - 1:
+        nav_builder.button(text="➡️ Далее", callback_data=f"prizes_page:{page + 1}")
+    
+    if page > 0 or page < total_pages - 1:
+        nav_builder.adjust(2 if (page > 0 and page < total_pages - 1) else 1)
+        builder.attach(nav_builder)
+
+    bottom_builder = InlineKeyboardBuilder()
+    bottom_builder.button(text="⬅️ Главное меню", callback_data="back_to_start")
+    bottom_builder.adjust(1)
+    builder.attach(bottom_builder)
+
+    return builder.as_markup()
+
+def prize_detail_keyboard(page: int) -> types.InlineKeyboardMarkup:
+    builder = InlineKeyboardBuilder()
+    builder.button(text="⬅️ К списку премий", callback_data=f"prizes_page:{page}")
+    return builder.as_markup()
+
 def salary_period_keyboard() -> types.InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
     builder.button(text="📅 Текущий период", callback_data="salary_period:current")
@@ -5974,17 +6141,7 @@ def salary_period_keyboard() -> types.InlineKeyboardMarkup:
     builder.adjust(1)
     return builder.as_markup()
 
-def profile_keyboard() -> types.InlineKeyboardMarkup:
-    builder = InlineKeyboardBuilder()
-    builder.button(text="🌐 Открыть сайт", url=SITE_URL)
-    builder.button(text="📍 Обновить пояс по GPS", callback_data="update_timezone_gps")
-    builder.button(text="⬅️ Назад", callback_data="back_to_start")
-    builder.adjust(1)
-    return builder.as_markup()
-
 def request_location_keyboard() -> types.ReplyKeyboardMarkup:
-    # Одноразовая клавиатура с кнопкой отправки геопозиции
-    builder = InlineKeyboardBuilder() # Для reply используем ReplyKeyboardBuilder
     from aiogram.utils.keyboard import ReplyKeyboardBuilder
     r_builder = ReplyKeyboardBuilder()
     r_builder.button(text="🗺 Отправить мою геопозицию", request_location=True)
@@ -5994,7 +6151,6 @@ def request_location_keyboard() -> types.ReplyKeyboardMarkup:
 FILE: telegram_bot\utils.py
 ================================================================================
 
-# File: telegram_bot/utils.py
 import re
 import aiohttp
 from datetime import datetime, date, timedelta
@@ -6026,8 +6182,41 @@ STATUS_MAP = {
     "active": "Активна"
 }
 
+def format_rubles(val: Any) -> str:
+    """Форматирует число в финансовый вид рублей до сотых (например: 1 234,56 ₽)."""
+    try:
+        f_val = float(val or 0.0)
+        formatted = f"{f_val:,.2f}".replace(",", " ").replace(".", ",")
+        return f"{formatted} ₽"
+    except Exception:
+        return "0,00 ₽"
+
+def get_shift_hours(shift: dict) -> float:
+    """Извлекает или вычисляет количество отработанных часов в смене."""
+    if "total_hours" in shift and shift["total_hours"] is not None:
+        try:
+            val = float(shift["total_hours"])
+            if val > 0:
+                return val
+        except (ValueError, TypeError):
+            pass
+
+    start_str = str(shift.get("start") or "").strip()
+    end_str = str(shift.get("end") or "").strip()
+    if start_str and end_str and ":" in start_str and ":" in end_str:
+        try:
+            sh, sm = map(int, start_str.split(":")[:2])
+            eh, em = map(int, end_str.split(":")[:2])
+            duration = (eh * 60 + em) - (sh * 60 + sm)
+            if duration < 0:
+                duration += 1440
+            return round(duration / 60.0, 2)
+        except Exception:
+            pass
+
+    return 0.0
+
 def mask_card(card: Optional[str]) -> str:
-    """Форматирует маску карты в вид 0000 **** **** 0000."""
     digits = re.sub(r"\D", "", card or "")
     if len(digits) >= 16:
         return f"{digits[:4]} {digits[4:8]} {digits[8:12]} {digits[12:]}".replace(digits[4:12], "**** ****")
@@ -6036,89 +6225,77 @@ def mask_card(card: Optional[str]) -> str:
     return digits or "—"
 
 def format_phone(phone_str: Optional[str]) -> str:
-    """Форматирует телефонный номер к российскому стандарту +7 (XXX) XXX-XX-XX."""
-    if not phone_str:
-        return "—"
-    
+    if not phone_str: return "—"
     digits = re.sub(r"\D", "", phone_str)
-    if not digits:
-        return phone_str
-        
-    # Приводим к 10-значному формату без ведущей 7 или 8
-    if len(digits) == 11 and digits.startswith(("7", "8")):
-        digits = digits[1:]
-    elif len(digits) > 11 and digits.startswith("7"):
-        digits = digits[-10:]
-        
-    if len(digits) == 10:
-        return f"+7 ({digits[0:3]}) {digits[3:6]}-{digits[6:8]}-{digits[8:10]}"
+    if not digits: return phone_str
+    if len(digits) == 11 and digits.startswith(("7", "8")): digits = digits[1:]
+    elif len(digits) > 11 and digits.startswith("7"): digits = digits[-10:]
+    if len(digits) == 10: return f"+7 ({digits[0:3]}) {digits[3:6]}-{digits[6:8]}-{digits[8:10]}"
     return phone_str
 
 def pluralize_boxes(count: int) -> str:
-    """Возвращает правильное склонение слова 'коробка' на русском языке."""
     n = abs(count) % 100
     n1 = n % 10
-    if 10 < n < 20:
-        return f"{count} коробок"
-    if n1 == 1:
-        return f"{count} коробка"
-    if 1 < n1 < 5:
-        return f"{count} коробки"
+    if 10 < n < 20: return f"{count} коробок"
+    if n1 == 1: return f"{count} коробка"
+    if 1 < n1 < 5: return f"{count} коробки"
     return f"{count} коробок"
 
 def parse_shift_date(raw_value: Any) -> Optional[date]:
-    if not raw_value:
-        return None
-
+    if not raw_value: return None
     value = str(raw_value).strip()
-    formats = (
-        "%Y-%m-%d", "%Y-%m-%dT%H:%M:%S",
-        "%Y-%m-%d %H:%M:%S", "%d.%m.%Y", "%d.%m.%Y %H:%M:%S",
-    )
-
+    formats = ("%Y-%m-%d", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M:%S.%f", "%Y-%m-%d %H:%M:%S", "%d.%m.%Y", "%d.%m.%Y %H:%M:%S")
     for fmt in formats:
-        try:
-            return datetime.strptime(value, fmt).date()
-        except ValueError:
-            pass
+        try: return datetime.strptime(value.split("Z")[0].split("+")[0], fmt).date()
+        except ValueError: pass
     return None
 
-def month_key(dt: date) -> str:
-    return f"{dt.year:04d}-{dt.month:02d}"
+def month_key(dt: date) -> str: return f"{dt.year:04d}-{dt.month:02d}"
 
 def month_label(month: str) -> str:
     try:
         year_str, month_str = month.split("-")
-        month_num = int(month_str)
-        return f"{MONTH_NAMES_RU.get(month_num, month_str)} {year_str}"
-    except Exception:
-        return month
+        return f"{MONTH_NAMES_RU.get(int(month_str), month_str)} {year_str}"
+    except Exception: return month
 
 def safe_value(value: Any, default: str = "—") -> str:
-    if value is None:
-        return default
+    if value is None: return default
     text = str(value).strip()
     return text if text else default
 
-def format_profile(user: dict) -> str:
+def format_profile(user: dict, prizes_count: int = 0) -> str:
     role_en = user.get('role', 'user')
     role_ru = ROLE_MAP.get(role_en, role_en)
     
     phone_formatted = format_phone(user.get('phone'))
     card_formatted = mask_card(user.get('card_number'))
 
+    has_active = user.get('has_active_shift', False)
+    status_str = "🟢 На смене" if has_active else "⚪ Не работает"
+
+    main_shifts = user.get('main_shifts_count', 0)
+    add_shifts = user.get('additional_shifts_count', 0)
+    if prizes_count == 0:
+        p_list = user.get('seasonal_prizes', [])
+        prizes_count = len(p_list) if isinstance(p_list, list) else 0
+
     return (
         "👤 <b>Профиль сотрудника</b>\n"
         "━━━━━━━━━━━━━━━━━━━\n"
         f"📎 <b>ID сотрудника:</b> <code>{safe_value(user.get('id'))}</code>\n"
         f"🔐 <b>Логин:</b> {safe_value(user.get('login'))}\n"
-        f"🎭 <b>Роль:</b> {role_ru}\n\n"
+        f"🎭 <b>Роль:</b> {role_ru}\n"
+        f"📌 <b>Текущий статус:</b> {status_str}\n\n"
         f"👨‍💼 <b>ФИО:</b> {safe_value(user.get('full_name'))}\n"
         f"🎂 <b>Дата рождения:</b> {safe_value(user.get('birth_date'))}\n"
         f"📞 <b>Телефон:</b> <code>{phone_formatted}</code>\n"
         f"🏠 <b>Адрес проживания:</b> {safe_value(user.get('address'))}\n\n"
         f"🌍 <b>Часовой пояс:</b> <code>{safe_value(user.get('timezone'), 'Europe/Moscow')}</code>\n\n"
-        "💳 <b>Реквизиты для выплат</b>\n"
+        "📊 <b>Статистика активности:</b>\n"
+        f"• Основных смен: {main_shifts}\n"
+        f"• Дополнительных смен: {add_shifts}\n"
+        f"• Наград / Премий: {prizes_count}\n\n"
+        "💳 <b>Реквизиты для выплат:</b>\n"
         f"🏦 <b>Банк:</b> {safe_value(user.get('bank_name'))}\n"
         f"💳 <b>Карта:</b> <code>{card_formatted}</code>\n"
         "━━━━━━━━━━━━━━━━━━━\n"
@@ -6131,10 +6308,8 @@ async def fetch_profile(telegram_id: str) -> Optional[dict]:
     try:
         async with aiohttp.ClientSession(headers=headers, timeout=timeout) as session:
             async with session.get(f"{BACKEND_URL}/auth/telegram/profile/{telegram_id}") as response:
-                if response.status == 200:
-                    return await response.json()
-    except Exception as exc:
-        logger.error(f"fetch_profile error: {exc}")
+                if response.status == 200: return await response.json()
+    except Exception as exc: logger.error(f"fetch_profile error: {exc}")
     return None
 
 async def fetch_shifts(telegram_id: str) -> list:
@@ -6146,8 +6321,7 @@ async def fetch_shifts(telegram_id: str) -> list:
                 if response.status == 200:
                     data = await response.json()
                     return data if isinstance(data, list) else []
-    except Exception as exc:
-        logger.error(f"fetch_shifts error: {exc}")
+    except Exception as exc: logger.error(f"fetch_shifts error: {exc}")
     return []
 
 async def fetch_fines(telegram_id: str) -> list:
@@ -6159,71 +6333,58 @@ async def fetch_fines(telegram_id: str) -> list:
                 if response.status == 200:
                     data = await response.json()
                     return data if isinstance(data, list) else []
-    except Exception as exc:
-        logger.error(f"fetch_fines error: {exc}")
+    except Exception as exc: logger.error(f"fetch_fines error: {exc}")
+    return []
+
+async def fetch_prizes(telegram_id: str) -> list:
+    headers = {"X-Bot-Key": BOT_INTERNAL_KEY} if BOT_INTERNAL_KEY else {}
+    timeout = aiohttp.ClientTimeout(total=12)
+    try:
+        async with aiohttp.ClientSession(headers=headers, timeout=timeout) as session:
+            async with session.get(f"{BACKEND_URL}/auth/telegram/prizes/{telegram_id}") as response:
+                if response.status == 200:
+                    data = await response.json()
+                    if isinstance(data, list): return data
+    except Exception as exc: logger.error(f"fetch_prizes error: {exc}")
+
+    profile = await fetch_profile(telegram_id)
+    if profile and isinstance(profile.get("seasonal_prizes"), list):
+        return profile.get("seasonal_prizes", [])
     return []
 
 def get_months_from_shifts(shifts: list[dict]) -> list[str]:
     months = set()
     for shift in shifts:
-        dt = parse_shift_date(shift.get("date"))
-        if dt:
-            months.add(month_key(dt))
+        dt = parse_shift_date(shift.get("date") or shift.get("start_time"))
+        if dt: months.add(month_key(dt))
     return sorted(months, reverse=True)
 
 def filter_shifts_by_month(shifts: list[dict], month: str) -> list[dict]:
-    result = []
-    for shift in shifts:
-        dt = parse_shift_date(shift.get("date"))
-        if dt and month_key(dt) == month:
-            result.append(shift)
-            
-    result.sort(
-        key=lambda item: (
-            parse_shift_date(item.get("date")) or date.min,
-            safe_value(item.get("start")),
-        ),
-        reverse=True,
-    )
+    result = [s for s in shifts if (dt := parse_shift_date(s.get("date") or s.get("start_time"))) and month_key(dt) == month]
+    result.sort(key=lambda item: (parse_shift_date(item.get("date") or item.get("start_time")) or date.min, safe_value(item.get("start"))), reverse=True)
     return result
 
 def format_shift_details(shift: dict) -> str:
     raw_income = float(shift.get('income', 0.0) or 0.0)
     raw_fine = float(shift.get('fine_amount', 0.0) or 0.0)
-    
-    role_en = shift.get('shift_role') or "main_employee"
-    role_ru = SHIFT_ROLE_MAP.get(role_en, role_en)
-    
-    status_en = shift.get('status') or "closed"
-    status_ru = STATUS_MAP.get(status_en, status_en)
-    
-    box_count_val = int(shift.get('box_count', 0) or 0)
-    box_text = pluralize_boxes(box_count_val)
-    
-    next_phone_raw = shift.get('next_staff_phone')
-    next_phone_formatted = format_phone(next_phone_raw) if next_phone_raw else "—"
+    role_ru = SHIFT_ROLE_MAP.get(shift.get('shift_role') or "main_employee", "Основной сотрудник")
+    status_ru = STATUS_MAP.get(shift.get('status') or "closed", "Закрыта")
+    box_text = pluralize_boxes(int(shift.get('box_count', 0) or 0))
+    next_phone_formatted = format_phone(shift.get('next_staff_phone'))
 
-    # Основной блок деталей смены
     text = (
         f"📅 <b>Детали смены: {safe_value(shift.get('date'))}</b>\n"
         "━━━━━━━━━━━━━━━━━━━\n"
         f"🏢 <b>ПВЗ:</b> {safe_value(shift.get('pvz'))}\n"
         f"🕒 <b>Время работы:</b> {safe_value(shift.get('start'))} - {safe_value(shift.get('end'))}\n"
-        f"⏱ <b>Всего часов:</b> {safe_value(shift.get('total_hours'), '0')} ч.\n"
+        f"⏱ <b>Всего часов:</b> {get_shift_hours(shift)} ч.\n"
         f"💼 <b>Должность:</b> {role_ru}\n"
         f"📌 <b>Статус:</b> {status_ru}\n\n"
-        f"💰 <b>Заработано:</b> {raw_income:,.2f} ₽\n"
+        f"💰 <b>Заработано:</b> {format_rubles(raw_income)}\n"
     )
-    
-    # Штрафы и Итоговая сумма выводятся условно при наличии штрафов
     if raw_fine > 0:
-        total_payout = raw_income - raw_fine
-        text += (
-            f"💸 <b>Штрафы:</b> {raw_fine:,.2f} ₽\n"
-            f"💵 <b>Итоговая сумма:</b> {total_payout:,.2f} ₽\n"
-        )
+        text += f"💸 <b>Штрафы:</b> {format_rubles(raw_fine)}\n💵 <b>Итоговая сумма:</b> {format_rubles(raw_income - raw_fine)}\n"
         
-    # Дополнительная информация и сменщик
     text += (
         "\n📦 <b>Дополнительная информация</b>\n"
         f"• Принято с утра: {box_text}\n"
@@ -6237,64 +6398,42 @@ def format_shift_details(shift: dict) -> str:
     )
     return text
 
-def build_salary_sheet(shifts: list[dict], fines: list[dict], period_type: str) -> str:
+def build_salary_sheet(shifts: list[dict], fines: list[dict], prizes: list[dict], period_type: str) -> str:
     now = datetime.now()
-
     if period_type == "current":
         start_date = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-        if now.month == 12:
-            end_date = datetime(now.year + 1, 1, 1) - timedelta(days=1)
-        else:
-            end_date = datetime(now.year, now.month + 1, 1) - timedelta(days=1)
+        end_date = (datetime(now.year + 1, 1, 1) if now.month == 12 else datetime(now.year, now.month + 1, 1)) - timedelta(days=1)
         title = "💰 <b>Текущий расчетный период</b>"
     else:
-        if now.month == 1:
-            start_date = datetime(now.year - 1, 12, 1)
-            end_date = datetime(now.year, now.month, 1) - timedelta(days=1)
-        else:
-            start_date = datetime(now.year, now.month - 1, 1)
-            end_date = datetime(now.year, now.month, 1) - timedelta(days=1)
+        start_date = datetime(now.year - 1, 12, 1) if now.month == 1 else datetime(now.year, now.month - 1, 1)
+        end_date = datetime(now.year, now.month, 1) - timedelta(days=1)
         title = "📋 <b>Предыдущий расчетный период</b>"
 
-    total_income = 0.0
-    total_fines = 0
-    total_hours = 0.0
-    shifts_count = 0
-
-    start_d = start_date.date()
-    end_d = end_date.date()
-
+    total_income, total_fines, total_prizes, total_hours, shifts_count = 0.0, 0.0, 0.0, 0.0, 0
+    start_d, end_d = start_date.date(), end_date.date()
     standalone_shift_ids = set()
 
     for fine in fines:
         fine_date = parse_shift_date(fine.get("created_at") or fine.get("date"))
-        if not fine_date:
-            continue
+        if fine_date and start_d <= fine_date <= end_d:
+            total_fines += float(fine.get("amount", 0) or fine.get("fine_amount", 0) or 0)
+            if s_id := fine.get("shift_id"): standalone_shift_ids.add(int(s_id))
 
-        if start_d <= fine_date <= end_d:
-            total_fines += int(fine.get("amount", 0) or fine.get("fine_amount", 0) or 0)
-            s_id = fine.get("shift_id")
-            if s_id:
-                standalone_shift_ids.add(int(s_id))
+    for prize in prizes:
+        prize_date = parse_shift_date(prize.get("created_at") or prize.get("date"))
+        if prize_date and start_d <= prize_date <= end_d:
+            total_prizes += float(prize.get("amount", 0) or prize.get("prize_amount", 0) or 0)
 
     for shift in shifts:
-        shift_date = parse_shift_date(shift.get("date"))
-        if not shift_date:
-            continue
-
-        if start_d <= shift_date <= end_d:
+        shift_date = parse_shift_date(shift.get("date") or shift.get("start_time"))
+        if shift_date and start_d <= shift_date <= end_d:
             total_income += float(shift.get("income", 0.0) or 0.0)
-            total_hours += float(shift.get("total_hours", 0.0) or 0.0)
+            total_hours += get_shift_hours(shift)
             shifts_count += 1
-            
-            s_id = shift.get("id")
-            if s_id and int(s_id) in standalone_shift_ids:
-                continue
-            else:
-                total_fines += int(shift.get("fine_amount", 0) or 0)
+            if not (s_id := shift.get("id")) or int(s_id) not in standalone_shift_ids:
+                total_fines += float(shift.get("fine_amount", 0) or 0)
 
-    # Итоговый баланс может уходить в минус
-    payout = total_income - total_fines
+    payout = total_income + total_prizes - total_fines
 
     return (
         f"{title}\n"
@@ -6303,11 +6442,12 @@ def build_salary_sheet(shifts: list[dict], fines: list[dict], period_type: str) 
         f"📊 <b>Количество смен:</b> {shifts_count}\n"
         f"⏱ <b>Отработанные часы:</b> {round(total_hours, 2)} ч.\n\n"
         "💵 <b>Финансовые показатели:</b>\n"
-        f"• Начисления за смены: {total_income:,.2f} ₽\n"
-        f"• Выписанные штрафы: {total_fines:,} ₽\n"
+        f"• Начисления за смены: +{format_rubles(total_income)}\n"
+        f"• Премии и поощрения: +{format_rubles(total_prizes)}\n"
+        f"• Выписанные штрафы: -{format_rubles(total_fines)}\n"
         "━━━━━━━━━━━━━━━━━━━\n"
         "✅ <b>К выплате (итого):</b>\n"
-        f"👉 <b>{payout:,.2f} ₽</b>"
+        f"👉 <b>{format_rubles(payout)}</b>"
     )
 
 async def get_timezone_by_coords(lat: float, lon: float) -> Optional[str]:
@@ -6315,11 +6455,8 @@ async def get_timezone_by_coords(lat: float, lon: float) -> Optional[str]:
     async with aiohttp.ClientSession() as session:
         try:
             async with session.get(url, timeout=5) as response:
-                if response.status == 200:
-                    data = await response.json()
-                    return data.get("timeZone")
-        except Exception as e:
-            logger.error(f"Error fetching timezone by coordinates: {e}")
+                if response.status == 200: return (await response.json()).get("timeZone")
+        except Exception as e: logger.error(f"Error fetching timezone: {e}")
     return None
 
 async def update_profile_timezone(telegram_id: str, tz_name: str) -> bool:
@@ -6327,11 +6464,7 @@ async def update_profile_timezone(telegram_id: str, tz_name: str) -> bool:
     timeout = aiohttp.ClientTimeout(total=10)
     try:
         async with aiohttp.ClientSession(headers=headers, timeout=timeout) as session:
-            async with session.post(
-                f"{BACKEND_URL}/auth/telegram/update-timezone/{telegram_id}",
-                json={"timezone": tz_name}
-            ) as response:
+            async with session.post(f"{BACKEND_URL}/auth/telegram/update-timezone/{telegram_id}", json={"timezone": tz_name}) as response:
                 return response.status == 200
-    except Exception as exc:
-        logger.error(f"update_profile_timezone error: {exc}")
+    except Exception as exc: logger.error(f"update_profile_timezone error: {exc}")
     return False
