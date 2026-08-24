@@ -24,7 +24,7 @@ from app.core.security import (
 )
 from app.models.user import User, RefreshToken, PasswordResetToken, MaxAuthSession, UserBiometric
 from app.models.shift import Shift
-from app.models.common import StandaloneFine  # 👈 ИСПРАВЛЕННЫЙ ИМПОРТ
+from app.models.common import StandaloneFine, SeasonalPrize
 from app.schemas.auth import (
     TokenResponse, LoginRequest, AdminLoginRequest, VerifyPinRequest, SetPinCodeRequest,
     SendPinResetCodeRequest, ResetPinCodeRequest, SendCodeRequest, VerifyCodeRequest,
@@ -443,3 +443,45 @@ def tg_fines(t_id: str, x_bot_key: str = Header(""), db: Session = Depends(get_d
     return [{
         "id": f.id, "amount": f.amount, "reason": f.reason, "created_at": f.created_at.astimezone(tz).strftime("%d.%m.%Y") if f.created_at else "-"
     } for f in db.scalars(select(StandaloneFine).where(StandaloneFine.user_id == u.id).order_by(StandaloneFine.created_at.desc())).all()]
+
+@router.get("/auth/max/prizes/{max_id}")
+def get_max_prizes(max_id: str, x_bot_key: str = Header(""), db: Session = Depends(get_db)):
+    tg_guard(x_bot_key)
+    u = get_or_404(db, User, db.scalar(select(User.id).where(User.max_id == max_id)))
+    tz = get_safe_tz(u.timezone or "Europe/Moscow")
+    prizes = db.scalars(
+        select(SeasonalPrize)
+        .where(SeasonalPrize.user_id == u.id)
+        .order_by(SeasonalPrize.created_at.desc())
+    ).all()
+    return [{
+        "id": p.id,
+        "amount": p.amount,
+        "season": p.season or "Премия",
+        "rank": p.rank or 0,
+        "congratulations": p.congratulations or "",
+        "reason": p.congratulations or "",
+        "created_at": p.created_at.astimezone(tz).strftime("%d.%m.%Y") if p.created_at else "-",
+        "date": p.created_at.astimezone(tz).strftime("%d.%m.%Y") if p.created_at else "-"
+    } for p in prizes]
+
+@router.get("/auth/telegram/prizes/{t_id}")
+def tg_prizes(t_id: str, x_bot_key: str = Header(""), db: Session = Depends(get_db)):
+    tg_guard(x_bot_key)
+    u = get_or_404(db, User, db.scalar(select(User.id).where(User.telegram_id == t_id)))
+    tz = get_safe_tz(u.timezone or "Europe/Moscow")
+    prizes = db.scalars(
+        select(SeasonalPrize)
+        .where(SeasonalPrize.user_id == u.id)
+        .order_by(SeasonalPrize.created_at.desc())
+    ).all()
+    return [{
+        "id": p.id,
+        "amount": p.amount,
+        "season": p.season or "Премия",
+        "rank": p.rank or 0,
+        "congratulations": p.congratulations or "",
+        "reason": p.congratulations or "",
+        "created_at": p.created_at.astimezone(tz).strftime("%d.%m.%Y") if p.created_at else "-",
+        "date": p.created_at.astimezone(tz).strftime("%d.%m.%Y") if p.created_at else "-"
+    } for p in prizes]

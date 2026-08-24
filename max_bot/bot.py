@@ -154,7 +154,10 @@ async def show_profile(user_id: int, mid: str = None) -> None:
         await send_or_edit_message_async(user_id, text, site_keyboard(), mid)
         return
 
-    await send_or_edit_message_async(user_id, format_profile(profile), profile_keyboard(), mid)
+    prizes = await fetch_prizes(str(user_id))
+    prizes_count = len(prizes) if prizes else len(profile.get("seasonal_prizes", []))
+
+    await send_or_edit_message_async(user_id, format_profile(profile, prizes_count=prizes_count), profile_keyboard(), mid)
 
 async def show_months_menu(user_id: int, mid: str = None) -> None:
     shifts = await fetch_shifts(str(user_id))

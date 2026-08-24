@@ -41,9 +41,10 @@ def fetch_users_with_stats(db: Session, users: List[User]) -> List[UserOut]:
     
     active_shift_user_ids = set(db.scalars(select(Shift.user_id).where(Shift.user_id.in_(user_ids), Shift.status == "active")).all())
 
+    # ВКЛЮЧАЕМ ВСЕ ПРЕМИИ В СТАТИСТИКУ
     prizes = db.scalars(
         select(SeasonalPrize).where(
-            SeasonalPrize.user_id.in_(user_ids), SeasonalPrize.rank > 0, SeasonalPrize.season != "Премия"
+            SeasonalPrize.user_id.in_(user_ids)
         ).order_by(SeasonalPrize.created_at.desc())
     ).all()
     

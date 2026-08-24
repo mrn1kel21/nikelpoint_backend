@@ -30,7 +30,6 @@ STATUS_MAP = {
 }
 
 def format_rubles(val: Any) -> str:
-    """Форматирует число в финансовый вид рублей до сотых (например: 1 234,56 ₽)."""
     try:
         f_val = float(val or 0.0)
         formatted = f"{f_val:,.2f}".replace(",", " ").replace(".", ",")
@@ -108,7 +107,7 @@ def safe_value(value: Any, default: str = "—") -> str:
     text = str(value).strip()
     return text if text else default
 
-def format_profile(user: dict) -> str:
+def format_profile(user: dict, prizes_count: int = 0) -> str:
     role_en = user.get('role', 'user')
     role_ru = ROLE_MAP.get(role_en, role_en)
     
@@ -120,8 +119,9 @@ def format_profile(user: dict) -> str:
 
     main_shifts = user.get('main_shifts_count', 0)
     add_shifts = user.get('additional_shifts_count', 0)
-    prizes_list = user.get('seasonal_prizes', [])
-    prizes_count = len(prizes_list) if isinstance(prizes_list, list) else 0
+    if prizes_count == 0:
+        p_list = user.get('seasonal_prizes', [])
+        prizes_count = len(p_list) if isinstance(p_list, list) else 0
 
     return (
         "👤 <b>Профиль сотрудника</b>\n"
@@ -185,6 +185,17 @@ async def fetch_fines(telegram_id: str) -> list:
     return []
 
 async def fetch_prizes(telegram_id: str) -> list:
+    headers = {"X-Bot-Key": BOT_INTERNAL_KEY} if BOT_INTERNAL_KEY else {}
+    timeout = aiohttp.ClientTimeout(total=12)
+    try:
+        async with aiohttp.ClientSession(headers=headers, timeout=timeout) as session:
+            async with session.get(f"{BACKEND_URL}/auth/telegram/prizes/{telegram_id}") as response:
+                if response.status == 200:
+                    data = await response.json()
+                    if isinstance(data, list): return data
+    except Exception as exc:
+        logger.error(f"fetch_prizes error: {exc}")
+
     profile = await fetch_profile(telegram_id)
     if profile and isinstance(profile.get("seasonal_prizes"), list):
         return profile.get("seasonal_prizes", [])
