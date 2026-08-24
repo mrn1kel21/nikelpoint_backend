@@ -49,7 +49,7 @@ from max_utils import (
     get_months_from_shifts, filter_shifts_by_month, month_label, format_shift_details,
     build_salary_sheet, get_timezone_by_coords, update_profile_timezone,
     verify_contact_hash, extract_phone_from_vcf, bind_max_id_by_phone,
-    get_backend_session
+    get_backend_session, format_rubles
 )
 from max_keyboards import (
     main_menu_keyboard, site_keyboard, bind_keyboard, back_keyboard,
@@ -271,17 +271,17 @@ async def show_shift_detail(user_id: int, shift_id: str, month: str, page: int, 
 
 async def show_fine_detail(user_id: int, fine_id: int, page: int, mid: str = None) -> None:
     fines = await fetch_fines(str(user_id))
-    fine = next((f for f in fines if f["id"] == fine_id), None)
+    fine = next((f for f in fines if str(f.get("id")) == str(fine_id)), None)
 
     if not fine:
         await send_or_edit_message_async(user_id, "❌ Штраф не найден в системе.", None, mid)
         return
 
-    amount = int(fine.get("amount", 0) or fine.get("fine_amount", 0))
+    amount = float(fine.get("amount", 0) or fine.get("fine_amount", 0))
     text = (
         f"💸 <b>Штраф #{fine['id']}</b>\n"
         "━━━━━━━━━━━━━━━━━━━\n"
-        f"💰 <b>Сумма удержания:</b> {amount:,} ₽\n"
+        f"💰 <b>Сумма удержания:</b> {format_rubles(amount)}\n"
         f"📅 <b>Дата начисления:</b> {fine.get('created_at') or fine.get('date', '—')}\n"
         f"📝 <b>Причина:</b> <i>{fine.get('reason') or fine.get('fine_reason', '—')}</i>\n"
         "━━━━━━━━━━━━━━━━━━━\n"
@@ -301,13 +301,13 @@ async def show_fine_detail(user_id: int, fine_id: int, page: int, mid: str = Non
 
 async def show_prize_detail(user_id: int, prize_id: int, page: int, mid: str = None) -> None:
     prizes = await fetch_prizes(str(user_id))
-    prize = next((p for p in prizes if p["id"] == prize_id), None)
+    prize = next((p for p in prizes if str(p.get("id")) == str(prize_id)), None)
 
     if not prize:
         await send_or_edit_message_async(user_id, "❌ Премия не найдена в системе.", None, mid)
         return
 
-    amount = int(prize.get("amount", 0))
+    amount = float(prize.get("amount", 0))
     rank = prize.get("rank", 0)
     rank_str = f" (#{rank} место)" if rank > 0 else ""
     
@@ -315,7 +315,7 @@ async def show_prize_detail(user_id: int, prize_id: int, page: int, mid: str = N
         f"🏆 <b>Премия #{prize['id']}</b>\n"
         "━━━━━━━━━━━━━━━━━━━\n"
         f"🎉 <b>Категория:</b> {prize.get('season', 'Премия')}{rank_str}\n"
-        f"💰 <b>Размер премии:</b> +{amount:,} ₽\n"
+        f"💰 <b>Размер премии:</b> +{format_rubles(amount)}\n"
         f"📅 <b>Дата выплат:</b> {prize.get('created_at') or prize.get('date', '—')}\n"
         f"📝 <b>Повод / Поздравление:</b>\n<i>{prize.get('congratulations') or prize.get('reason', '—')}</i>\n"
         "━━━━━━━━━━━━━━━━━━━"

@@ -165,75 +165,59 @@ from slowapi.util import get_remote_address
 from slowapi.errors import RateLimitExceeded
 from sqlalchemy import select
 
-# Добавление путей для внутренних ботов в sys.path
 project_root = Path(__file__).resolve().parent
 sys.path.append(str(project_root / "max_bot"))
 sys.path.append(str(project_root / "telegram_bot"))
 
 from max_bot.certs_loader import init_russian_certs
-from max_bot.bot import process_bot_started, process_callback, process_message
-
-# Импорт ядра, базы данных и конфигураций
 from app.core.config import IS_RENDER
-from app.core.database import engine, Base, SessionLocal
+from app.core.database import engine, Base, SessionLocal, check_and_add_application_columns
 from app.models.shift import ShiftRate
 
-# Импорт сервисов и фоновых задач
 from app.services import websocket as ws_service
 from app.services.websocket import heartbeat_loop
 from app.services.shift_tasks import auto_close_shifts_loop
 
-# Импорт роутеров
 from app.routers import (
     auth_router, users_router, pvz_router, shifts_router,
     schedule_router, fines_prizes_router, files_apps_router, notifications_router
 )
 
 logger = logging.getLogger("main")
-
-# Ограничитель частоты запросов (Rate Limiter)
 limiter = Limiter(key_func=get_remote_address)
 
-# --- УПРАВЛЕНИЕ ЖИЗНЕННЫМ ЦИКЛОМ ПРИЛОЖЕНИЯ (LIFESPAN) ---
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # 1. Захватываем главный Event Loop для WebSocket-сервиса
-    main_loop = asyncio.get_running_loop()
-    ws_service.MAIN_LOOP = main_loop
-    print(f"[BACKEND] Главный Event Loop зарегистрирован: {main_loop}")
+    ws_service.MAIN_LOOP = asyncio.get_running_loop()
+    print(f"[BACKEND] Главный Event Loop зарегистрирован: {ws_service.MAIN_LOOP}")
 
-    # 2. Инициализация российских сертификатов Минцифры
     try:
         init_russian_certs()
-        print("[BACKEND] Российские сертификаты успешно инициализированы.")
+        print("[BACKEND] Сертификаты Минцифры инициализированы.")
     except Exception as e:
         logger.warning(f"Ошибка загрузки сертификатов: {e}")
 
-    # 3. Создание таблиц и начальных ставок в БД
     Base.metadata.create_all(bind=engine)
+    check_and_add_application_columns()
+
     with SessionLocal() as db:
         for r_name in ["main_employee", "additional_employee"]:
             if not db.scalar(select(ShiftRate).where(ShiftRate.role == r_name)):
                 db.add(ShiftRate(role=r_name, rate=0))
         db.commit()
 
-    # 4. Запуск Telegram-бота, MAX вебхука и фоновых задач
     from telegram_bot.bot import bot as tg_bot, dp as tg_dp
     tg_task = asyncio.create_task(tg_dp.start_polling(tg_bot))
-    print("[BACKEND] Telegram бот запущен.")
-    print("[BACKEND] MAX бот работает в режиме Webhook.")
+    print("[BACKEND] Telegram бот успешно запущен.")
 
-    # 👈 АВТО-РЕГИСТРАЦИЯ ВЕБХУКА MAX ПРИ СТАРТЕ СЕРВЕРА
-    from app.services.max_bot import register_max_webhook  # 👈 Импортируем из нового max_bot.py
+    from app.services.max_bot import register_max_webhook
     asyncio.create_task(register_max_webhook())
 
     auto_close_task = asyncio.create_task(auto_close_shifts_loop())
     ws_heartbeat_task = asyncio.create_task(heartbeat_loop())
 
-    yield  # --- Сервер принимает запросы ---
+    yield
 
-    # 5. Грациозная остановка (Shutdown)
-    print("[BACKEND] Остановка фоновых задач и сессий...")
     ws_heartbeat_task.cancel()
     auto_close_task.cancel()
 
@@ -241,35 +225,29 @@ async def lifespan(app: FastAPI):
         await tg_dp.stop_polling()
         await tg_bot.session.close()
         tg_task.cancel()
-        print("[BACKEND] Telegram бот остановлен.")
     except Exception as e:
         print(f"[BACKEND-ERROR] Ошибка при остановке Telegram бота: {e}")
 
     try:
         from max_bot.bot import close_session as close_max_session
         await close_max_session()
-        print("[BACKEND] Сессия MAX бота закрыта.")
     except Exception as e:
         print(f"[BACKEND-ERROR] Ошибка закрытия сессии MAX: {e}")
 
     engine.dispose()
 
-# --- ИНИЦИАЛИЗАИЯ ПРИЛОЖЕНИЯ FASTAPI ---
 app = FastAPI(
     title="NikelPoint API",
     version="1.1.0",
     lifespan=lifespan,
-    # Выключаем /docs для анонимов на Render, оставляем активным на localhost
     docs_url=None if IS_RENDER else "/docs",
     redoc_url=None if IS_RENDER else "/redoc",
     openapi_url=None if IS_RENDER else "/openapi.json"
 )
 
-# Ограничение частоты запросов
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
-# Мидлвары (CORS и сжатие GZip)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
@@ -279,7 +257,6 @@ app.add_middleware(
         "http://127.0.0.1:5173",
         "http://192.168.0.102:5173",
     ],
-    # Разрешает запросы с любых поддоменов Vercel (например, с превью-ссылок)
     allow_origin_regex=r"https://.*\.vercel\.app",
     allow_credentials=True,
     allow_methods=["*"],
@@ -287,7 +264,6 @@ app.add_middleware(
 )
 app.add_middleware(GZipMiddleware, minimum_size=1000)
 
-# --- ПОДКЛЮЧЕНИЕ ВСЕХ МОДУЛЬНЫХ РОУТЕРОВ ---
 app.include_router(auth_router)
 app.include_router(users_router)
 app.include_router(pvz_router)
@@ -297,10 +273,9 @@ app.include_router(fines_prizes_router)
 app.include_router(files_apps_router)
 app.include_router(notifications_router)
 
-# --- ТОЧКА ВХОДА ДЛЯ ЛОКАЛЬНОГО ЗАПУСКА ---
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run("main:app", host="0.0.0.0", port=8000, reload=True)
+    uvicorn.run("main:app", host="0.0.0.0", port=8000)
 
 ================================================================================
 FILE: requirements.txt
@@ -399,16 +374,22 @@ FILE: vercel.json
 FILE: app\core\config.py
 ================================================================================
 
-from pathlib import Path
 import os
 import re
+from pathlib import Path
 from dotenv import load_dotenv
+from fastapi import HTTPException, UploadFile
+
+try:
+    import magic
+except ImportError:
+    magic = None
 
 load_dotenv()
 
 # --- ФЛАГИ ОКРУЖЕНИЯ ---
 IS_VERCEL = os.getenv("VERCEL") == "1"
-IS_RENDER = os.getenv("RENDER") == "true"
+IS_RENDER = os.getenv("RENDER") == "true" or os.getenv("RENDER_SERVICE_ID") is not None
 
 # --- ПУТИ К ДИРЕКТОРИЯМ ---
 if IS_VERCEL:
@@ -418,7 +399,7 @@ else:
     UPLOAD_DIR = Path("uploads").resolve()
     TEMPLATES_DIR = Path("templates").resolve()
 
-# Безопасное создание необходимых папок
+# Безопасное создание папок
 try:
     UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
     TEMPLATES_DIR.mkdir(parents=True, exist_ok=True)
@@ -426,6 +407,47 @@ except OSError:
     pass
 
 MAX_FILE_SIZE = 10 * 1024 * 1024  # 10 MB
+
+# Автосоздание шаблонов при отсутствии
+for t_name in ["sick", "vacation", "resignation", "other"]:
+    t_file = TEMPLATES_DIR / f"{t_name}.pdf"
+    if not t_file.exists():
+        try:
+            t_file.write_text(
+                f"ОБРАЗЕЦ ЗАЯВЛЕНИЯ: {t_name.upper()}\n\n"
+                f"Я, ___________________________________, прошу предоставить мне {t_name.upper()} "
+                f"с «___» __________ 202__ г.\n\nПодпись: _______________  Дата: ___________",
+                encoding="utf-8"
+            )
+        except OSError:
+            pass
+
+async def validate_file(file: UploadFile, max_size: int = MAX_FILE_SIZE):
+    """Валидация размера и расширения/MIME-типа загружаемых файлов."""
+    content = await file.read(max_size + 1)
+    if len(content) > max_size:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Размер файла превышает максимально допустимый лимит {max_size / (1024 * 1024)} МБ."
+        )
+    await file.seek(0)
+    header_chunk = content[:2048]
+    mime_type = None
+    if magic:
+        try:
+            mime_type = magic.from_buffer(header_chunk, mime=True)
+        except Exception:
+            pass
+            
+    if not mime_type:
+        mime_type = file.content_type or "application/octet-stream"
+        
+    allowed_mimes = ["image/jpeg", "image/png", "application/pdf", "image/webp"]
+    if mime_type not in allowed_mimes:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Неподдерживаемый тип файла: {mime_type}. Допускаются только форматы JPEG, PNG, WEBP и PDF."
+        )
 
 # --- БЕЗОПАСНОСТЬ И JWT ---
 SECRET_KEY = os.getenv("SECRET_KEY", "super-secret-key-change-me")
@@ -477,6 +499,8 @@ VK_CLIENT_SECRET_ANDROID = os.getenv("VK_CLIENT_SECRET_ANDROID", "")
 VAPID_PRIVATE_KEY = os.getenv("VAPID_PRIVATE_KEY", "BO6BG1DtfQDuk-KES4K4QoJUZZY6Lgw9M2yx_g1j57x2nh7gCM9d3K-k2apvB9wSKC05RHI7CkgkVP8CniUnTP0")
 VAPID_CLAIMS = {"sub": os.getenv("VAPID_ADMIN_EMAIL", "mailto:nikolaikuzm0@gmail.com")}
 
+SITE_URL = os.getenv("SITE_URL", "https://nikelpoint-frontend.vercel.app")
+
 SHIFT_KEYS = ("pkg_mailka", "pkg_medium", "pkg_large", "tape", "re_16_25", "re_25_40", "re_30_40", "re_50_60", "re_70_80")
 ALLOWED_USER_ROLES = {"user", "employee", "manager", "owner"}
 REPORT_NAMES = {"returns": "Скриншот возвратов", "audit": "Аудит", "inventory": "Инвентаризация", "utilities": "Показания ЖКХ"}
@@ -487,7 +511,7 @@ FILE: app\core\database.py
 
 from typing import Generator, Any
 from fastapi import HTTPException
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.orm import DeclarativeBase, sessionmaker, Session
 from app.core.config import DATABASE_URL, CONNECT_ARGS
 
@@ -517,6 +541,57 @@ def get_or_404(db: Session, model: Any, obj_id: int, msg: str = "Объект н
     if not (obj := db.get(model, obj_id)):
         raise HTTPException(status_code=404, detail=msg)
     return obj
+
+def check_and_add_application_columns():
+    """Авто-миграция: добавляет отсутствующие столбцы в таблицы при запуске."""
+    try:
+        inspector = inspect(engine)
+        
+        # 1. Таблица users
+        if "users" in inspector.get_table_names():
+            columns_users = [col["name"] for col in inspector.get_columns("users")]
+            if columns_users:
+                if "vk_id" not in columns_users:
+                    with engine.begin() as conn:
+                        conn.execute(text("ALTER TABLE users ADD COLUMN vk_id VARCHAR(64) UNIQUE"))
+                if "timezone" not in columns_users:
+                    with engine.begin() as conn:
+                        conn.execute(text("ALTER TABLE users ADD COLUMN timezone VARCHAR(64) DEFAULT 'Europe/Moscow'"))
+                if "avatar_path" not in columns_users:
+                    with engine.begin() as conn:
+                        conn.execute(text("ALTER TABLE users ADD COLUMN avatar_path TEXT"))
+                if "avatar_message_id" not in columns_users:
+                    with engine.begin() as conn:
+                        conn.execute(text("ALTER TABLE users ADD COLUMN avatar_message_id INTEGER"))
+                if "yandex_id" not in columns_users:
+                    with engine.begin() as conn:
+                        conn.execute(text("ALTER TABLE users ADD COLUMN yandex_id VARCHAR(64) UNIQUE"))
+                if "max_id" not in columns_users:
+                    with engine.begin() as conn:
+                        conn.execute(text("ALTER TABLE users ADD COLUMN max_id VARCHAR(64) UNIQUE"))
+                if "max_token" not in columns_users:
+                    with engine.begin() as conn:
+                        conn.execute(text("ALTER TABLE users ADD COLUMN max_token VARCHAR(64)"))
+                if "pin_code_hash" not in columns_users:
+                    with engine.begin() as conn:
+                        conn.execute(text("ALTER TABLE users ADD COLUMN pin_code_hash VARCHAR(255)"))
+
+        # 2. Таблица notifications
+        if "notifications" in inspector.get_table_names():
+            columns_notifications = [col["name"] for col in inspector.get_columns("notifications")]
+            if columns_notifications:
+                if "requester_id" not in columns_notifications:
+                    with engine.begin() as conn:
+                        conn.execute(text("ALTER TABLE notifications ADD COLUMN requester_id INTEGER"))
+                if "pvz_id" not in columns_notifications:
+                    with engine.begin() as conn:
+                        conn.execute(text("ALTER TABLE notifications ADD COLUMN pvz_id INTEGER"))
+                if "status" not in columns_notifications:
+                    with engine.begin() as conn:
+                        conn.execute(text("ALTER TABLE notifications ADD COLUMN status VARCHAR(32)"))
+
+    except Exception as e:
+        print(f"[MIGRATION-ERROR] Ошибка при проверке схемы базы данных: {e}")
 
 ================================================================================
 FILE: app\core\security.py
@@ -573,7 +648,7 @@ def decode_token(token: str) -> dict:
     try:
         return jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
     except JWTError:
-        raise HTTPException(status_code=401, detail="Недействительный маркер авторизации")
+        raise HTTPException(status_code=401, detail="Invalid token")
 
 def verify_ws_token(token: str) -> int:
     try:
@@ -592,14 +667,14 @@ def verify_ws_token(token: str) -> int:
 
 def tg_guard(x_bot_key: str):
     if INTERNAL_BOT_KEY and x_bot_key != INTERNAL_BOT_KEY:
-        raise HTTPException(status_code=403, detail="Неверный секретный ключ бота")
+        raise HTTPException(status_code=403, detail="Forbidden: Invalid bot key")
 
-# --- ЗАВИСИМОСТИ FASTAPI (DEPENDENCIES) ---
+# --- ЗАВИСИМОСТИ FASTAPI ---
 def get_current_user(
     creds: HTTPAuthorizationCredentials = Depends(security), 
     db: Session = Depends(get_db)
 ):
-    from app.models.user import User  # Импорт здесь исключает круговые зависимости
+    from app.models.user import User
 
     payload = decode_token(creds.credentials)
     if payload.get("role") == "admin":
@@ -614,11 +689,11 @@ def get_current_user(
         )
     try:
         sub_id = int(payload.get("sub", 0))
-        user = get_or_404(db, User, sub_id, "Пользователь не найден")
+        user = get_or_404(db, User, sub_id, "User not found")
     except (ValueError, TypeError):
-        raise HTTPException(status_code=401, detail="Неверный формат токена")
+        raise HTTPException(status_code=401, detail="Invalid token sub")
 
-    # Сброс выбранного ПВЗ по истечении срока
+    # Сброс выбранного ПВЗ по истечении 12 часов
     if user.selected_pvz_expires_at and now_utc() > ensure_utc(user.selected_pvz_expires_at):
         user.selected_pvz_id = user.selected_pvz_expires_at = None
         db.commit()
@@ -628,7 +703,7 @@ def get_current_user(
 def require_roles(roles: set[str]):
     def checker(u = Depends(get_current_user)):
         if u.role not in roles:
-            raise HTTPException(status_code=403, detail="Доступ запрещен для вашей роли")
+            raise HTTPException(status_code=403, detail="Доступ запрещен")
         return u
     return checker
 
@@ -638,7 +713,7 @@ def get_current_admin(creds: HTTPAuthorizationCredentials = Depends(security)) -
     payload = decode_token(creds.credentials)
     if payload.get("role") == "admin" and str(payload.get("sub")) == ADMIN_USERNAME:
         return ADMIN_USERNAME
-    raise HTTPException(status_code=403, detail="Требуются права администратора")
+    raise HTTPException(status_code=403, detail="Forbidden")
 
 ================================================================================
 FILE: app\models\common.py
@@ -948,6 +1023,7 @@ __all__ = [
 FILE: app\routers\auth.py
 ================================================================================
 
+import asyncio
 import os
 import re
 import uuid
@@ -964,7 +1040,7 @@ from sqlalchemy.orm import Session
 from app.core.config import (
     ACCESS_TOKEN_EXPIRE_MINUTES, ADMIN_USERNAME, ADMIN_PASSWORD, ADMIN_TOKEN_EXPIRE,
     YANDEX_CLIENT_ID, YANDEX_CLIENT_SECRET, YANDEX_CLIENT_ID_ANDROID, YANDEX_CLIENT_SECRET_ANDROID,
-    TELEGRAM_CLIENT_ID, TELEGRAM_CLIENT_ID_ANDROID
+    TELEGRAM_CLIENT_ID, TELEGRAM_CLIENT_ID_ANDROID, validate_file
 )
 from app.core.database import get_db, save_obj, get_or_404
 from app.core.security import (
@@ -972,6 +1048,8 @@ from app.core.security import (
     decode_token, get_current_user, tg_guard, now_utc
 )
 from app.models.user import User, RefreshToken, PasswordResetToken, MaxAuthSession, UserBiometric
+from app.models.shift import Shift
+from app.models.common import StandaloneFine  # 👈 ИСПРАВЛЕННЫЙ ИМПОРТ
 from app.schemas.auth import (
     TokenResponse, LoginRequest, AdminLoginRequest, VerifyPinRequest, SetPinCodeRequest,
     SendPinResetCodeRequest, ResetPinCodeRequest, SendCodeRequest, VerifyCodeRequest,
@@ -982,14 +1060,16 @@ from app.schemas.auth import (
 )
 from app.schemas.user import UserOut, UpdateTimezoneRequest
 from app.services.telegram import (
-    upload_registration_docs_to_telegram, verify_telegram_id_token, exchange_vk_code_for_user_info,
-    upload_to_telegram, upload_avatar_to_telegram
+    upload_registration_docs_to_telegram, verify_telegram_id_token, exchange_vk_code_for_user_info
 )
 from app.services.email import send_email_via_mailersend
 from app.services.push import add_notification
 from app.services.shift_tasks import get_safe_tz
+from max_bot.bot import process_bot_started, process_callback, process_message
 
 router = APIRouter(tags=["Auth"])
+
+# --- РЕГИСТРАЦИЯ И ВХОД ПО ЛОГИНУ/ПАРОЛЮ ---
 
 @router.post("/auth/register", response_model=UserOut, status_code=201)
 async def register(
@@ -1010,6 +1090,11 @@ async def register(
     
     if db.scalar(select(User).where((User.login == clean_login) | (User.email == clean_email))): 
         raise HTTPException(400, "Логин или email уже заняты")
+
+    await validate_file(passport)
+    await validate_file(registration)
+    await validate_file(inn)
+    await validate_file(snils)
 
     phone_clean, card_clean = re.sub(r"\D", "", phone), re.sub(r"\D", "", card_number)
     p_hash = await hash_password_async(password) if password else ""
@@ -1045,7 +1130,7 @@ async def register(
 async def login(request: Request, data: LoginRequest, db: Session = Depends(get_db)):
     u = db.scalar(select(User).where((User.login == data.login) | (User.email == data.login.lower())))
     if not u or not u.password_hash or not await verify_password_async(data.password, u.password_hash):
-        raise HTTPException(401, "Неверный логин или пароль")
+        raise HTTPException(401, "Неверные данные")
         
     tok, jti, exp = create_refresh_token(str(u.id), timedelta(days=30))
     save_obj(db, RefreshToken(user_id=u.id, token_jti=jti, expires_at=exp))
@@ -1054,9 +1139,9 @@ async def login(request: Request, data: LoginRequest, db: Session = Depends(get_
 @router.post("/auth/refresh", response_model=TokenResponse)
 def refresh_token(refresh_token: str = Form(...), db: Session = Depends(get_db)):
     payload = decode_token(refresh_token)
-    if payload.get("typ") != "refresh": raise HTTPException(401, "Неверный тип токена")
+    if payload.get("typ") != "refresh": raise HTTPException(401, "Invalid")
     row = db.scalar(select(RefreshToken).where(RefreshToken.token_jti == payload.get("jti")))
-    if not row or row.revoked or not (u := db.get(User, int(payload.get("sub", 0)))): raise HTTPException(401, "Токен недействителен")
+    if not row or row.revoked or not (u := db.get(User, int(payload.get("sub", 0)))): raise HTTPException(401, "Invalid/revoked")
     row.revoked = True
     tok, jti, exp = create_refresh_token(str(u.id), timedelta(days=30))
     save_obj(db, RefreshToken(user_id=u.id, token_jti=jti, expires_at=exp))
@@ -1068,6 +1153,8 @@ def logout(refresh_token: str = Form(...), db: Session = Depends(get_db)):
         row.revoked = True
         db.commit()
     return {"status": "ok"}
+
+# --- ПИН-КОД ---
 
 @router.post("/auth/verify-pin", response_model=TokenResponse)
 async def verify_pin(request: Request, data: VerifyPinRequest, u: User = Depends(get_current_user), db: Session = Depends(get_db)):
@@ -1081,13 +1168,306 @@ async def verify_pin(request: Request, data: VerifyPinRequest, u: User = Depends
 async def set_pin_code(data: SetPinCodeRequest, u: User = Depends(get_current_user), db: Session = Depends(get_db)):
     u.pin_code_hash = await hash_password_async(data.pin_code.strip())
     db.commit()
-    return {"status": "success", "message": "ПИН-код сохранен"}
+    return {"status": "success", "message": "ПИН-код успешно сохранен"}
+
+@router.post("/auth/send-pin-reset-code")
+async def send_pin_reset_code(request: Request, data: SendPinResetCodeRequest, db: Session = Depends(get_db)):
+    user = db.scalar(select(User).where(User.email == data.email.strip().lower()))
+    if not user:
+        raise HTTPException(404, "Пользователь с такой почтой не найден")
+    code = f"{random.randint(100000, 999999)}"
+    user.email_verification_code = code
+    db.commit()
+    
+    html_body = f"<div style='font-family:sans-serif;padding:20px;text-align:center;'><h2>Сброс ПИН-кода NikelPoint</h2><p>Код: <b>{code}</b></p></div>"
+    success = await send_email_via_mailersend(to_email=user.email, subject="Сброс ПИН-кода — NikelPoint", html_content=html_body)
+    if not success:
+        return {"status": "dev_mode", "message": "Код выведен в консоль.", "code": code}
+    return {"status": "success", "message": "Код отправлен на почту."}
+
+@router.post("/auth/reset-pin-code", response_model=TokenResponse)
+async def reset_pin_code(data: ResetPinCodeRequest, db: Session = Depends(get_db)):
+    user = db.scalar(select(User).where(User.email == data.email.strip().lower()))
+    if not user or user.email_verification_code != data.code.strip():
+        raise HTTPException(400, "Неверный код сброса")
+        
+    user.pin_code_hash = await hash_password_async(data.new_pin_code.strip())
+    user.email_verification_code = None
+    db.commit()
+    
+    tok, jti, exp = create_refresh_token(str(user.id), timedelta(days=30))
+    save_obj(db, RefreshToken(user_id=user.id, token_jti=jti, expires_at=exp))
+    return TokenResponse(access_token=create_access_token(str(user.id), timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)), refresh_token=tok)
+
+# --- WEBAUTHN (БИОМЕТРИЯ) ---
+
+@router.post("/auth/webauthn/register-options")
+async def webauthn_register_options(u: User = Depends(get_current_user)):
+    challenge = hmac.new(b"webauthn", os.urandom(32), "sha256").hexdigest()
+    return {"challenge": challenge, "user_id": str(u.id), "user_name": u.full_name or u.login, "rp_name": "NikelPoint"}
+
+@router.post("/auth/webauthn/register-verify")
+async def webauthn_register_verify(data: WebAuthnRegisterVerifyRequest, u: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    if not db.scalar(select(UserBiometric).where(UserBiometric.credential_id == data.credential_id)):
+        db.add(UserBiometric(user_id=u.id, credential_id=data.credential_id, public_key=data.public_key))
+        db.commit()
+    return {"status": "success", "message": "Отпечаток пальца успешно привязан"}
+
+@router.post("/auth/webauthn/login-options")
+async def webauthn_login_options():
+    return {"challenge": hmac.new(b"webauthn", os.urandom(32), "sha256").hexdigest()}
+
+@router.post("/auth/webauthn/login-verify", response_model=TokenResponse)
+async def webauthn_login_verify(data: WebAuthnLoginVerifyRequest, db: Session = Depends(get_db)):
+    bio = db.scalar(select(UserBiometric).where(UserBiometric.credential_id == data.credential_id))
+    if not bio or not (u := db.get(User, bio.user_id)) or not u.is_active:
+        raise HTTPException(400, "Биометрический ключ не найден")
+    tok, jti, exp = create_refresh_token(str(u.id), timedelta(days=30))
+    save_obj(db, RefreshToken(user_id=u.id, token_jti=jti, expires_at=exp))
+    return TokenResponse(access_token=create_access_token(str(u.id), timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)), refresh_token=tok)
+
+# --- OAUTH ЛОГИН И СВЯЗЫВАНИЕ ---
+
+@router.post("/auth/oauth-login")
+async def oauth_login(data: OAuthLoginRequest, db: Session = Depends(get_db)):
+    u, target_uid, target_email = None, data.uid, data.email
+    if data.provider == "yandex" and data.code:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            token_res = await client.post("https://oauth.yandex.ru/token", data={"grant_type": "authorization_code", "code": data.code, "client_id": YANDEX_CLIENT_ID, "client_secret": YANDEX_CLIENT_SECRET, "redirect_uri": (data.redirect_uri or "").rstrip('/')})
+            if token_res.is_success:
+                prof = (await client.get("https://login.yandex.ru/info", headers={"Authorization": f"OAuth {token_res.json().get('access_token')}"})).json()
+                target_uid = str(prof.get("id"))
+                target_email = prof.get("default_email")
+
+    if data.provider == "vk" and data.code:
+        target_uid, target_email = await exchange_vk_code_for_user_info(data.code, data.code_verifier, data.device_id, data.redirect_uri or "", data.state)
+
+    if data.provider == "telegram" and data.id_token:
+        payload = await verify_telegram_id_token(data.id_token)
+        target_uid = str(payload.get("id") or payload.get("sub"))
+
+    if not target_uid:
+        return {"register": True, "provider": data.provider, "uid": None, "email": ""}
+
+    attr_map = {"yandex": User.yandex_id, "vk": User.vk_id, "telegram": User.telegram_id, "google": User.google_id, "mailru": User.mailru_id}
+    if attr := attr_map.get(data.provider):
+        u = db.scalar(select(User).where(attr == target_uid))
+
+    if not u and target_email:
+        u = db.scalar(select(User).where(User.email == target_email.lower()))
+        if u and attr:
+            setattr(u, attr.key, target_uid)
+            u.is_email_verified = True
+            db.commit()
+
+    if not u:
+        return {"register": True, "provider": data.provider, "uid": target_uid, "email": target_email or ""}
+
+    tok, jti, exp = create_refresh_token(str(u.id), timedelta(days=30))
+    save_obj(db, RefreshToken(user_id=u.id, token_jti=jti, expires_at=exp))
+    return TokenResponse(access_token=create_access_token(str(u.id), timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)), refresh_token=tok)
+
+# --- MAX BOT ВЕБХУКИ И ИНТЕГРАЦИЯ ---
+
+@router.post("/auth/max-webhook")
+async def max_webhook(request: Request):
+    try:
+        body = await request.json()
+        updates = body.get("updates", [body]) if isinstance(body, dict) else (body if isinstance(body, list) else [])
+        for update in updates:
+            if not isinstance(update, dict): continue
+            u_type = update.get("update_type")
+            if u_type == "bot_started": asyncio.create_task(process_bot_started(update))
+            elif "callback" in update or u_type in ("callback", "callback_query", "message_callback"):
+                asyncio.create_task(process_callback(update.get("callback") or update, update.get("message", {}).get("body", {}).get("mid")))
+            elif "message" in update or u_type == "message_created":
+                asyncio.create_task(process_message(update.get("message") or update))
+    except Exception: pass
+    return {"status": "ok"}
+
+@router.post("/auth/max-link")
+def gen_max_link(u: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    u.max_token = uuid.uuid4().hex
+    db.commit()
+    return {"url": f"https://max.ru/{os.getenv('MAX_BOT_USERNAME', 'se13709891_bot')}?start={u.max_token}"}
+
+@router.post("/auth/max-bind")
+def bind_max(data: MaxBindRequest, db: Session = Depends(get_db)):
+    u = get_or_404(db, User, db.scalar(select(User.id).where(User.max_token == data.token)))
+    u.max_id, u.max_token = data.max_id, None
+    db.commit()
+    return {"status": "ok", "full_name": u.full_name or u.login}
+
+@router.post("/auth/max-bind-phone")
+def bind_max_phone(data: MaxBindPhoneRequest, db: Session = Depends(get_db)):
+    clean_phone = re.sub(r"\D", "", data.phone)
+    u = db.scalar(select(User).where(User.phone == clean_phone))
+    session = db.scalar(select(MaxAuthSession).where(MaxAuthSession.max_id == data.max_id, MaxAuthSession.status == "pending").order_by(MaxAuthSession.created_at.desc()).limit(1))
+    
+    if not u:
+        if session: session.status, session.phone = "prefill", clean_phone; db.commit()
+        raise HTTPException(404, "Сотрудник с таким номером не найден")
+        
+    u.max_id = data.max_id
+    if session: session.status, session.user_id, session.phone = "authenticated", u.id, clean_phone
+    db.commit()
+    return {"status": "ok", "full_name": u.full_name or u.login}
+
+@router.post("/auth/max-login-init")
+def max_login_init(db: Session = Depends(get_db)):
+    token = uuid.uuid4().hex
+    db.add(MaxAuthSession(token=token, status="pending"))
+    db.commit()
+    return {"token": token, "bot_url": f"https://max.ru/{os.getenv('MAX_BOT_USERNAME', 'se13709891_bot')}?start=login_{token}"}
+
+@router.get("/auth/max-login-check/{token}")
+def max_login_check(token: str, db: Session = Depends(get_db)):
+    session = db.scalar(select(MaxAuthSession).where(MaxAuthSession.token == token))
+    if not session: raise HTTPException(404, "Сессия не найдена")
+    if session.status == "authenticated" and (u := db.get(User, session.user_id)):
+        tok, jti, exp = create_refresh_token(str(u.id), timedelta(days=30))
+        save_obj(db, RefreshToken(user_id=u.id, token_jti=jti, expires_at=exp))
+        return {"status": "authenticated", "access_token": create_access_token(str(u.id), timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)), "refresh_token": tok}
+    return {"status": session.status}
+
+@router.post("/auth/max-login-associate")
+def max_login_associate(data: MaxAssociateRequest, x_bot_key: str = Header(""), db: Session = Depends(get_db)):
+    tg_guard(x_bot_key)
+    session = get_or_404(db, MaxAuthSession, db.scalar(select(MaxAuthSession.id).where(MaxAuthSession.token == data.token)))
+    session.max_id = data.max_id
+    db.commit()
+    return {"status": "ok"}
+
+@router.get("/auth/profile-by-phone/{phone}", response_model=UserOut)
+def get_profile_by_phone(phone: str, x_bot_key: str = Header(""), db: Session = Depends(get_db)):
+    tg_guard(x_bot_key)
+    return get_or_404(db, User, db.scalar(select(User.id).where(User.phone == re.sub(r"\D", "", phone))))
+
+@router.get("/auth/max/profile/{max_id}", response_model=UserOut)
+def get_max_profile(max_id: str, x_bot_key: str = Header(""), db: Session = Depends(get_db)):
+    tg_guard(x_bot_key)
+    return get_or_404(db, User, db.scalar(select(User.id).where(User.max_id == max_id)))
+
+@router.get("/auth/max/shifts/{max_id}")
+def get_max_shifts(max_id: str, x_bot_key: str = Header(""), db: Session = Depends(get_db)):
+    tg_guard(x_bot_key)
+    u = get_or_404(db, User, db.scalar(select(User.id).where(User.max_id == max_id)))
+    tz = get_safe_tz(u.timezone or "Europe/Moscow")
+    return [{
+        "id": s.id, "pvz": s.pvz_name, "date": s.start_time.astimezone(tz).strftime("%d.%m.%Y") if s.start_time else "-",
+        "start": s.start_time.astimezone(tz).strftime("%H:%M") if s.start_time else "-",
+        "end": s.end_time.astimezone(tz).strftime("%H:%M") if s.end_time else "-", "income": s.income, "status": s.status
+    } for s in db.scalars(select(Shift).where(Shift.user_id == u.id).order_by(Shift.start_time.desc())).all()]
+
+@router.get("/auth/max/fines/{max_id}")
+def get_max_fines(max_id: str, x_bot_key: str = Header(""), db: Session = Depends(get_db)):
+    tg_guard(x_bot_key)
+    u = get_or_404(db, User, db.scalar(select(User.id).where(User.max_id == max_id)))
+    tz = get_safe_tz(u.timezone or "Europe/Moscow")
+    return [{
+        "id": f.id, "amount": f.amount, "reason": f.reason, "created_at": f.created_at.astimezone(tz).strftime("%d.%m.%Y") if f.created_at else "-"
+    } for f in db.scalars(select(StandaloneFine).where(StandaloneFine.user_id == u.id).order_by(StandaloneFine.created_at.desc())).all()]
+
+@router.post("/auth/max/update-timezone/{max_id}")
+def post_max_timezone(max_id: str, data: UpdateTimezoneRequest, x_bot_key: str = Header(""), db: Session = Depends(get_db)):
+    tg_guard(x_bot_key)
+    u = get_or_404(db, User, db.scalar(select(User.id).where(User.max_id == max_id)))
+    u.timezone = data.timezone
+    db.commit()
+    return {"status": "success", "timezone": u.timezone}
+
+# --- ПОЧТА И ПАРОЛИ ---
+
+@router.post("/auth/send-verification-code")
+async def send_verification_code(request: Request, data: SendCodeRequest, db: Session = Depends(get_db)):
+    user = db.scalar(select(User).where(User.email == data.email.lower()))
+    if not user: raise HTTPException(404, "Пользователь не найден")
+    code = f"{random.randint(100000, 999999)}"
+    user.email_verification_code = code
+    db.commit()
+    await send_email_via_mailersend(user.email, "Код подтверждения NikelPoint", f"Код: {code}")
+    return {"status": "success", "message": "Код отправлен"}
+
+@router.post("/auth/verify-email-code")
+def verify_email_code(data: VerifyCodeRequest, db: Session = Depends(get_db)):
+    user = db.scalar(select(User).where(User.email == data.email.lower()))
+    if not user or user.email_verification_code != data.code.strip(): raise HTTPException(400, "Неверный код")
+    user.is_email_verified, user.email_verification_code = True, None
+    db.commit()
+    return {"status": "success"}
+
+@router.post("/auth/forgot-password")
+async def forgot_password(request: Request, data: RequestResetRequest, db: Session = Depends(get_db)):
+    u = db.scalar(select(User).where(User.phone == re.sub(r"\D", "", data.phone)))
+    if not u: return {"message": "Запрос обработан"}
+    token = uuid.uuid4().hex
+    db.add(PasswordResetToken(user_id=u.id, token=token, expires_at=now_utc() + timedelta(hours=1)))
+    db.commit()
+    await send_email_via_mailersend(u.email, "Сброс пароля", f"Ссылка: {os.getenv('SITE_URL')}/reset-password?token={token}")
+    return {"message": "Инструкции отправлены"}
+
+@router.post("/auth/reset-password")
+async def reset_password(data: ResetPasswordRequest, db: Session = Depends(get_db)):
+    row = db.scalar(select(PasswordResetToken).where(PasswordResetToken.token == data.token, PasswordResetToken.expires_at > now_utc(), PasswordResetToken.used == False))
+    if not row or not (u := db.get(User, row.user_id)): raise HTTPException(400, "Ссылка устарела")
+    u.password_hash = await hash_password_async(data.new_password)
+    row.used = True
+    db.commit()
+    return {"message": "Пароль изменен"}
 
 @router.post("/admin/login", response_model=TokenResponse)
 async def admin_login(request: Request, data: AdminLoginRequest):
     is_valid = await verify_password_async(data.password, ADMIN_PASSWORD) if ADMIN_PASSWORD.startswith(("$2a$", "$2b$")) else hmac.compare_digest(data.password, ADMIN_PASSWORD)
-    if data.username != ADMIN_USERNAME or not is_valid: raise HTTPException(401, "Неверный логин/пароль администратора")
+    if data.username != ADMIN_USERNAME or not is_valid: raise HTTPException(401, "Неверный логин/пароль")
     return TokenResponse(access_token=create_access_token(ADMIN_USERNAME, timedelta(minutes=ADMIN_TOKEN_EXPIRE), role="admin"))
+
+# --- TELEGRAM БОТ РУЧКИ ---
+
+@router.post("/auth/telegram/update-timezone/{t_id}")
+def tg_update_timezone(t_id: str, data: UpdateTimezoneRequest, x_bot_key: str = Header(""), db: Session = Depends(get_db)):
+    tg_guard(x_bot_key)
+    u = get_or_404(db, User, db.scalar(select(User.id).where(User.telegram_id == t_id)))
+    u.timezone = data.timezone
+    db.commit()
+    return {"status": "success", "timezone": u.timezone}
+
+@router.post("/auth/telegram-link")
+def gen_tg_link(u: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    u.telegram_token = uuid.uuid4().hex
+    db.commit()
+    return {"url": f"https://t.me/n1kel_bot?start={u.telegram_token}"}
+
+@router.post("/auth/telegram-bind")
+def bind_tg(data: TelegramBindRequest, db: Session = Depends(get_db)):
+    u = get_or_404(db, User, db.scalar(select(User.id).where(User.telegram_token == data.token)))
+    u.telegram_id, u.telegram_token = data.telegram_id, None
+    db.commit()
+    return {"status": "ok", "full_name": u.full_name or u.login}
+
+@router.get("/auth/telegram/profile/{t_id}", response_model=UserOut)
+def tg_profile(t_id: str, x_bot_key: str = Header(""), db: Session = Depends(get_db)):
+    tg_guard(x_bot_key)
+    return get_or_404(db, User, db.scalar(select(User.id).where(User.telegram_id == t_id)))
+
+@router.get("/auth/telegram/shifts/{t_id}")
+def tg_shifts(t_id: str, x_bot_key: str = Header(""), db: Session = Depends(get_db)):
+    tg_guard(x_bot_key)
+    u = get_or_404(db, User, db.scalar(select(User.id).where(User.telegram_id == t_id)))
+    tz = get_safe_tz(u.timezone or "Europe/Moscow")
+    return [{
+        "id": s.id, "pvz": s.pvz_name, "date": s.start_time.astimezone(tz).strftime("%d.%m.%Y") if s.start_time else "-",
+        "start": s.start_time.astimezone(tz).strftime("%H:%M") if s.start_time else "-",
+        "end": s.end_time.astimezone(tz).strftime("%H:%M") if s.end_time else "-", "income": s.income, "status": s.status
+    } for s in db.scalars(select(Shift).where(Shift.user_id == u.id).order_by(Shift.start_time.desc())).all()]
+
+@router.get("/auth/telegram/fines/{t_id}")
+def tg_fines(t_id: str, x_bot_key: str = Header(""), db: Session = Depends(get_db)):
+    tg_guard(x_bot_key)
+    u = get_or_404(db, User, db.scalar(select(User.id).where(User.telegram_id == t_id)))
+    tz = get_safe_tz(u.timezone or "Europe/Moscow")
+    return [{
+        "id": f.id, "amount": f.amount, "reason": f.reason, "created_at": f.created_at.astimezone(tz).strftime("%d.%m.%Y") if f.created_at else "-"
+    } for f in db.scalars(select(StandaloneFine).where(StandaloneFine.user_id == u.id).order_by(StandaloneFine.created_at.desc())).all()]
 
 ================================================================================
 FILE: app\routers\files_apps.py
@@ -1101,7 +1481,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.core.config import TEMPLATES_DIR, UPLOAD_DIR, TELEGRAM_BOT_TOKEN, REPORT_NAMES
+from app.core.config import TEMPLATES_DIR, UPLOAD_DIR, TELEGRAM_BOT_TOKEN, REPORT_NAMES, validate_file
 from app.core.database import get_db, save_obj, get_or_404
 from app.core.security import get_current_user, get_manager_user
 from app.models.common import UserApplication, StoredFile
@@ -1132,6 +1512,7 @@ async def upload_generic_file(
     u: User = Depends(get_current_user), 
     db: Session = Depends(get_db)
 ):
+    await validate_file(file)
     tg_id = await upload_to_telegram(file)
     f = _save_file_db(db, tg_id, file, u.id, "generic")
     return {"id": f.id, "telegram_file_id": tg_id, "url": f"/files/{tg_id}"}
@@ -1147,6 +1528,9 @@ async def upload_returns_photo(
     if s.user_id != u.id or s.status == "closed":
         raise HTTPException(403, "Чужая смена")
     
+    for file in files:
+        await validate_file(file)
+        
     ids = await upload_files_to_telegram(files, f"📸 Возвраты\n👤 {u.full_name or u.login}\n🆔 {s.id}")
     return {
         "success": True, 
@@ -1161,6 +1545,9 @@ async def upload_report(
     u: User = Depends(get_current_user), 
     db: Session = Depends(get_db)
 ):
+    for file in files:
+        await validate_file(file)
+
     active = db.scalar(select(Shift).where(Shift.user_id == u.id, Shift.pvz_id == pvz_id, Shift.status == "active"))
     ids = await upload_files_to_telegram(files, f"📄 {REPORT_NAMES.get(report_type, 'Документ')}\n👤 {u.full_name or u.login}")
     return {
@@ -1169,7 +1556,8 @@ async def upload_report(
     }
 
 @router.get("/files/{file_id:path}")
-async def serve_file(file_id: str, u: User = Depends(get_current_user)):
+async def serve_file(file_id: str):
+    """Публичный эндпоинт для раздачи аватарок, фото смен и документов в браузере."""
     safe_path = (UPLOAD_DIR / file_id).resolve()
     if safe_path.is_relative_to(UPLOAD_DIR) and safe_path.is_file():
         return FileResponse(safe_path)
@@ -1182,7 +1570,7 @@ async def serve_file(file_id: str, u: User = Depends(get_current_user)):
             
             data = res.json()
             if not data or not data.get("ok") or "result" not in data or "file_path" not in data["result"]:
-                raise HTTPException(404, "Файл не найден или устарел")
+                raise HTTPException(404, "Файл не найден или устарел в Telegram")
                 
             file_path = data['result']['file_path']
             url = f"https://api.telegram.org/file/bot{TELEGRAM_BOT_TOKEN}/{file_path}"
@@ -1226,7 +1614,8 @@ def delete_stored_file(file_id: int, u: User = Depends(get_current_user), db: Se
 # --- ШАБЛОНЫ И ЗАЯВЛЕНИЯ ---
 
 @router.get("/auth/templates/{doc_type}")
-def download_template(doc_type: str, u: User = Depends(get_current_user)):
+def download_template(doc_type: str):
+    """Публичный эндпоинт скачивания бланков заявлений."""
     if doc_type not in {"sick", "vacation", "resignation", "other"}:
         raise HTTPException(400, "Неверный тип шаблона")
     file_path = TEMPLATES_DIR / f"{doc_type}.pdf"
@@ -1272,6 +1661,7 @@ async def create_application(
     u: User = Depends(get_current_user), 
     db: Session = Depends(get_db)
 ):
+    await validate_file(file)
     tg_id = await upload_to_telegram(file)
     app_obj = UserApplication(
         user_id=u.id, user_full_name=u.full_name or u.login, 
@@ -1310,46 +1700,92 @@ FILE: app\routers\fines_prizes.py
 ================================================================================
 
 from typing import Literal
-from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks
+from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks, Query
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db, get_or_404
 from app.core.security import get_current_user, get_manager_user
 from app.models.common import StandaloneFine, SeasonalPrize
+from app.models.shift import Shift
 from app.models.pvz import PVZ
 from app.models.user import User
 from app.schemas.common import IssueFineRequest, IssuePrizeRequest, AwardSeasonalPrizeRequest
 from app.services.push import add_notification
 from app.services.websocket import broadcast_data_update
+from app.services.shift_tasks import _format_history, _format_prize_history
 
 router = APIRouter(tags=["Fines & Prizes"])
-
-def _format_prize_history(p: SeasonalPrize, db: Session | None = None) -> dict:
-    is_seasonal = bool(p.rank and p.rank > 0 and p.season and p.season != "Премия")
-    return {
-        "id": f"prize-{p.id}",
-        "item_type": "prize",
-        "user_id": p.user_id,
-        "userName": p.user_full_name,
-        "amount": p.amount,
-        "congratulations": p.congratulations,
-        "season": p.season if is_seasonal else "Премия",
-        "rank": p.rank if is_seasonal else 0,
-        "is_seasonal": is_seasonal,
-        "date": p.created_at.strftime("%d.%m.%Y") if p.created_at else "",
-        "start": p.created_at.strftime("%H:%M") if p.created_at else "",
-        "created_at": p.created_at.isoformat() if p.created_at else None,
-        "sortDate": p.created_at.isoformat() if p.created_at else None,
-        "status": "closed",
-        "pvz": "Сезонная премия" if is_seasonal else "Премия"
-    }
 
 # --- ШТРАФЫ ---
 
 @router.get("/fines")
-def get_fines(u: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    return db.scalars(select(StandaloneFine).where(StandaloneFine.user_id == u.id)).all()
+def get_unified_fines(
+    scope: Literal["my", "managed", "all"] = "my",
+    sort_by: str = "created_at",
+    order: Literal["asc", "desc"] = "desc",
+    month: str | None = Query(None),  # 👈 Фильтрация по месяцу
+    u: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    if u.role == "admin" and scope == "my":
+        scope = "all"
+
+    reverse = (order == "desc")
+
+    if scope == "my":
+        standalone_fines = db.scalars(select(StandaloneFine).where(StandaloneFine.user_id == u.id)).all()
+        shift_fines = db.scalars(select(Shift).where(Shift.user_id == u.id, Shift.fine_amount > 0)).all()
+        out = [_format_history(f, False, db) for f in standalone_fines] + \
+              [_format_history(s, True, db) for s in shift_fines if not any(sf.shift_id == s.id for sf in standalone_fines)]
+    elif scope == "managed":
+        if u.role not in ("manager", "owner", "admin"):
+            raise HTTPException(403, "Доступ запрещен")
+        if u.role in ("owner", "admin"):
+            sf_query = select(Shift).where(Shift.fine_amount > 0)
+            st_query = select(StandaloneFine)
+        else:
+            ids = db.scalars(select(PVZ.id).where(PVZ.is_active, PVZ.manager_user_id == u.id)).all()
+            uids_set = {u.id}
+            if ids:
+                uids = db.scalars(select(User.id).where(User.is_active, User.assigned_pvz_ids.overlap(list(ids)))).all()
+                uids_set.update(uids)
+            uids_list = list(uids_set)
+            sf_query = select(Shift).where(Shift.fine_amount > 0, Shift.user_id.in_(uids_list))
+            st_query = select(StandaloneFine).where(StandaloneFine.user_id.in_(uids_list))
+        
+        standalone_fines = db.scalars(st_query).all()
+        associated_shift_ids = {f.shift_id for f in standalone_fines if f.shift_id is not None}
+        if associated_shift_ids:
+            sf_query = sf_query.where(~Shift.id.in_(list(associated_shift_ids)))
+        shifts_with_fines = db.scalars(sf_query).all()
+        out = [_format_history(f, False, db) for f in standalone_fines] + [_format_history(s, True, db) for s in shifts_with_fines]
+    elif scope == "all":
+        if u.role not in ("owner", "admin"):
+            raise HTTPException(403, "Доступ только для администраторов")
+        standalone_fines = db.scalars(select(StandaloneFine)).all()
+        associated_shift_ids = {f.shift_id for f in standalone_fines if f.shift_id is not None}
+        legacy_shifts_query = select(Shift).where(Shift.fine_amount > 0)
+        if associated_shift_ids:
+            legacy_shifts_query = legacy_shifts_query.where(~Shift.id.in_(list(associated_shift_ids)))
+        legacy_shifts = db.scalars(legacy_shifts_query).all()
+        out = [_format_history(f, False, db) for f in standalone_fines] + [_format_history(s, True, db) for s in legacy_shifts]
+
+    if month:
+        out = [x for x in out if str(x.get("start_time") or x.get("created_at") or "").startswith(month)]
+
+    def key_fn(x):
+        if sort_by in ("amount", "fine_amount"):
+            return float(x.get("fine_amount", 0) or x.get("amount", 0) or 0)
+        elif sort_by in ("reason", "fine_reason"):
+            return str(x.get("fine_reason", "") or x.get("reason", "") or "")
+        elif sort_by in ("user", "userName", "user_full_name"):
+            return str(x.get("userName", "") or "")
+        elif sort_by in ("pvz", "pvz_name"):
+            return str(x.get("pvz", "") or "")
+        return x.get("created_at") or ""
+        
+    return sorted(out, key=key_fn, reverse=reverse)
 
 @router.post("/fines")
 def issue_fine(data: IssueFineRequest, bg_tasks: BackgroundTasks, u: User = Depends(get_manager_user), db: Session = Depends(get_db)):
@@ -1361,9 +1797,13 @@ def issue_fine(data: IssueFineRequest, bg_tasks: BackgroundTasks, u: User = Depe
     return fine
 
 @router.delete("/fines/{f_id}")
-def delete_fine(f_id: int, bg_tasks: BackgroundTasks, u: User = Depends(get_manager_user), db: Session = Depends(get_db)):
-    f = get_or_404(db, StandaloneFine, f_id)
-    db.delete(f)
+def delete_fine(f_id: int, is_standalone: bool = True, bg_tasks: BackgroundTasks = None, u: User = Depends(get_manager_user), db: Session = Depends(get_db)):
+    if is_standalone:
+        f = get_or_404(db, StandaloneFine, f_id)
+        db.delete(f)
+    else:
+        s = get_or_404(db, Shift, f_id)
+        s.fine_amount, s.fine_reason = 0, ""
     db.commit()
     return {"status": "success"}
 
@@ -1374,7 +1814,7 @@ def get_unified_prizes(
     scope: Literal["my", "managed", "all"] = "my",
     sort_by: str = "created_at",
     order: Literal["asc", "desc"] = "desc",
-    month: str | None = None,
+    month: str | None = Query(None),  # 👈 Фильтрация по месяцу
     u: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
@@ -1403,6 +1843,9 @@ def get_unified_prizes(
         prizes = db.scalars(select(SeasonalPrize)).all()
 
     out = [_format_prize_history(p, db) for p in prizes]
+
+    if month:
+        out = [x for x in out if str(x.get("created_at") or "").startswith(month)]
     
     def key_fn(x):
         if sort_by == "amount":
@@ -1458,19 +1901,17 @@ def award_seasonal_prize(data: AwardSeasonalPrizeRequest, bg_tasks: BackgroundTa
 FILE: app\routers\notifications.py
 ================================================================================
 
-import json
-from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect, status, Query
+from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect, status, Query, HTTPException
 from sqlalchemy import select, delete, update
 from sqlalchemy.orm import Session
-
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 
 from app.core.database import get_db, get_or_404
 from app.core.security import get_current_user, get_manager_user, verify_ws_token
 from app.models.common import Notification, UserPushSubscription
 from app.schemas.common import NotificationOut, PushSubscriptionModel, BulkDeleteRequest
 from app.schemas.base import WSMessage
-from app.services.websocket import manager
+from app.services.websocket import manager, broadcast_data_update
 
 router = APIRouter(tags=["Notifications & WS"])
 
@@ -1478,29 +1919,68 @@ router = APIRouter(tags=["Notifications & WS"])
 def get_notifications(u = Depends(get_current_user), db: Session = Depends(get_db)):
     return db.scalars(select(Notification).where(Notification.user_id == u.id).order_by(Notification.created_at.desc())).all()
 
+@router.put("/notifications/{n_id}/read", response_model=NotificationOut)
+def mark_read(n_id: int, u = Depends(get_current_user), db: Session = Depends(get_db)):
+    n = get_or_404(db, Notification, n_id)
+    if n.user_id != u.id: raise HTTPException(404)
+    n.read = True
+    db.commit()
+    return n
+
+@router.put("/notifications/read-all")
+def mark_all_read(u = Depends(get_current_user), db: Session = Depends(get_db)):
+    db.execute(update(Notification).where(Notification.user_id == u.id, Notification.read == False).values(read=True))
+    db.commit()
+    return {"status": "ok"}
+
+@router.delete("/notifications/all")
+def delete_all_notifications(u = Depends(get_current_user), db: Session = Depends(get_db)):
+    db.execute(delete(Notification).where(Notification.user_id == u.id))
+    db.commit()
+    return {"status": "ok"}
+
+@router.post("/notifications/bulk-delete")
+def delete_bulk_notifications(req: BulkDeleteRequest, u = Depends(get_current_user), db: Session = Depends(get_db)):
+    db.execute(delete(Notification).where(Notification.user_id == u.id, Notification.id.in_(req.ids)))
+    db.commit()
+    return {"status": "ok"}
+
+@router.delete("/notifications/{n_id}")
+def delete_notification(n_id: int, u = Depends(get_current_user), db: Session = Depends(get_db)):
+    n = get_or_404(db, Notification, n_id)
+    if n.user_id != u.id: raise HTTPException(403)
+    db.delete(n)
+    db.commit()
+    return {"status": "ok"}
+
+@router.post("/auth/push-subscribe")
+def subscribe_push(sub: PushSubscriptionModel, u = Depends(get_current_user), db: Session = Depends(get_db)):
+    existing_subs = db.scalars(select(UserPushSubscription).where(UserPushSubscription.user_id == u.id)).all()
+    matched_sub = next((s for s in existing_subs if s.subscription_data.get("endpoint") == sub.endpoint), None)
+            
+    if matched_sub:
+        matched_sub.subscription_data = sub.model_dump()
+        db.commit()
+    else:
+        db.add(UserPushSubscription(user_id=u.id, subscription_data=sub.model_dump()))
+        db.commit()
+        
+    return {"status": "subscribed"}
+
 @router.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket, token: str | None = Query(None)):
-    # 1. Принимаем WebSocket-соединение СРАЗУ, чтобы браузер не рвал связь
-    await websocket.accept()
-
     if not token:
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
         return
 
-    # 2. Проверяем токен
     try:
         user_id = verify_ws_token(token)
-    except Exception as err:
-        print(f"[WS-AUTH-ERROR] Ошибка авторизации WebSocket: {err}")
+    except Exception:
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
         return
 
-    # 3. Добавляем в список активных подключений
-    if user_id not in manager.active_connections:
-        manager.active_connections[user_id] = []
-    manager.active_connections[user_id].append(websocket)
+    await manager.connect(websocket, user_id)
 
-    # Приветственное сообщение
     welcome_msg = WSMessage(
         type="system",
         event="welcome",
@@ -1509,7 +1989,6 @@ async def websocket_endpoint(websocket: WebSocket, token: str | None = Query(Non
     )
     await websocket.send_json(welcome_msg.model_dump())
 
-    # 4. Слушаем входящие ping-сообщения
     try:
         while True:
             data = await websocket.receive_text()
@@ -1519,6 +1998,12 @@ async def websocket_endpoint(websocket: WebSocket, token: str | None = Query(Non
         manager.disconnect(websocket, user_id)
     except Exception:
         manager.disconnect(websocket, user_id)
+
+@router.post("/notifications/test/{user_id}")
+async def send_test_notification(user_id: int, payload: dict | None = None, u = Depends(get_manager_user)):
+    msg = WSMessage(type="notification", event="test_notification", data=payload or {"text": "Test WS Notification"})
+    await manager.send_to_user(user_id, msg)
+    return {"status": "sent", "user_id": user_id}
 
 @router.post("/broadcast")
 async def broadcast_message(payload: dict | None = None, u = Depends(get_manager_user)):
@@ -1530,20 +2015,26 @@ async def broadcast_message(payload: dict | None = None, u = Depends(get_manager
 FILE: app\routers\pvz.py
 ================================================================================
 
+import json
+import asyncio
+from datetime import datetime, timezone, timedelta
 from fastapi import APIRouter, Depends, HTTPException, Request, BackgroundTasks
+from fastapi.responses import StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db, save_obj, get_or_404
-from app.core.security import get_current_user, get_manager_user
+from app.core.security import get_current_user, get_manager_user, now_utc
 from app.models.pvz import PVZ
+from app.models.shift import Shift
 from app.models.common import Notification
+from app.models.user import User
 from app.schemas.pvz import PVZOut, CreatePVZRequest, UpdatePVZRequest, ResolveAccessRequest
 from app.services.push import add_notification
 
-router = APIRouter(prefix="/pvz", tags=["PVZ"])
+router = APIRouter(tags=["PVZ"])
 
-@router.get("", response_model=list[PVZOut])
+@router.get("/pvz", response_model=list[PVZOut])
 def get_pvz_list(db: Session = Depends(get_db), u = Depends(get_current_user)):
     stmt = select(PVZ).where(PVZ.is_active == True)
     if u.role == "manager":
@@ -1553,18 +2044,18 @@ def get_pvz_list(db: Session = Depends(get_db), u = Depends(get_current_user)):
         stmt = stmt.where(PVZ.id.in_(u.assigned_pvz_ids))
     return db.scalars(stmt).all()
 
-@router.post("", response_model=PVZOut)
+@router.post("/pvz", response_model=PVZOut)
 def create_pvz(data: CreatePVZRequest, db: Session = Depends(get_db), u = Depends(get_manager_user)):
     return save_obj(db, PVZ(**data.model_dump()))
 
-@router.put("/{pvz_id}", response_model=PVZOut)
+@router.put("/pvz/{pvz_id}", response_model=PVZOut)
 def update_pvz(pvz_id: int, data: UpdatePVZRequest, db: Session = Depends(get_db), u = Depends(get_manager_user)):
     p = get_or_404(db, PVZ, pvz_id)
     if u.role == "manager" and p.manager_user_id != u.id: raise HTTPException(403, "Чужой ПВЗ")
     for k, v in data.model_dump(exclude_unset=True).items(): setattr(p, k, v)
     return save_obj(db, p)
 
-@router.delete("/{pvz_id}")
+@router.delete("/pvz/{pvz_id}")
 def delete_pvz(pvz_id: int, db: Session = Depends(get_db), u = Depends(get_manager_user)):
     p = get_or_404(db, PVZ, pvz_id)
     if u.role == "manager" and p.manager_user_id != u.id: raise HTTPException(403, "Чужой ПВЗ")
@@ -1572,15 +2063,103 @@ def delete_pvz(pvz_id: int, db: Session = Depends(get_db), u = Depends(get_manag
     db.commit()
     return {"status": "deleted"}
 
-@router.post("/ip-login/{pvz_id}")
+@router.post("/pvz/ip-login/{pvz_id}")
 def pvz_ip_login(pvz_id: int, req: Request, bg_tasks: BackgroundTasks, db: Session = Depends(get_db)):
     p = get_or_404(db, PVZ, pvz_id)
     ip = req.client.host
     if ip not in [i.strip() for i in (p.allowed_ips or "").split(",")]: raise HTTPException(403, "IP не разрешён")
     if p.manager_user_id: 
-        add_notification(db, bg_tasks, p.manager_user_id, "Новый вход в ПВЗ", f"Вход с IP {ip} на пункте «{p.name}».", "info")
+        add_notification(db, bg_tasks, p.manager_user_id, "Новый вход в ПВЗ", f"Зафиксирован вход с IP {ip} на пункте «{p.name}».", "info")
     db.commit()
     return {"success": True, "ip": ip, "pvz_id": p.id}
+
+@router.post("/pvz/request-access/{pvz_id}")
+def request_pvz_access(pvz_id: int, bg_tasks: BackgroundTasks, u: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    p = get_or_404(db, PVZ, pvz_id)
+    if not p.manager_user_id: raise HTTPException(400, "У данного ПВЗ нет руководителя")
+    
+    n = add_notification(
+        db, bg_tasks, p.manager_user_id, "Запрос доступа к ПВЗ", 
+        f"Сотрудник {u.full_name or u.login} запрашивает доступ к пункту «{p.name}».", 
+        "access_request", requester_id=u.id, pvz_id=p.id, status="pending"
+    )
+    return {"notification_id": n.id, "status": "pending"}
+
+@router.get("/pvz/request-access/{pvz_id}/status")
+def get_pvz_access_status(pvz_id: int, u: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    n = db.scalar(select(Notification).where(Notification.requester_id == u.id, Notification.pvz_id == pvz_id, Notification.type == "access_request").order_by(Notification.created_at.desc()))
+    return {"status": n.status or "pending"} if n else {"status": "none"}
+
+@router.get("/pvz/{pvz_id}/events")
+async def get_pvz_events(pvz_id: int, request: Request, db: Session = Depends(get_db)):
+    """Эндпоинт реального времени (SSE) и списка событий ПВЗ для экрана PvzScreen."""
+    p = get_or_404(db, PVZ, pvz_id)
+    
+    accept = request.headers.get("accept", "")
+    if "text/event-stream" in accept:
+        async def event_generator():
+            try:
+                yield f"data: {json.dumps({'event': 'connected', 'pvz_id': pvz_id, 'has_active_shift': p.has_active_shift})}\n\n"
+                while True:
+                    if await request.is_disconnected():
+                        break
+                    await asyncio.sleep(15)
+                    yield f"data: {json.dumps({'event': 'ping', 'timestamp': datetime.now(timezone.utc).isoformat()})}\n\n"
+            except asyncio.CancelledError:
+                pass
+
+        return StreamingResponse(event_generator(), media_type="text/event-stream")
+
+    shifts = db.scalars(select(Shift).where(Shift.pvz_id == pvz_id).order_by(Shift.start_time.desc()).limit(10)).all()
+    notifications = db.scalars(select(Notification).where(Notification.pvz_id == pvz_id).order_by(Notification.created_at.desc()).limit(10)).all()
+    
+    events_list = []
+    for s in shifts:
+        events_list.append({
+            "id": f"shift-{s.id}",
+            "type": "shift",
+            "title": f"Смена ({s.status})",
+            "text": f"{s.user_full_name}: {s.shift_role or 'Сотрудник'}",
+            "created_at": s.start_time.isoformat() if s.start_time else None
+        })
+    for n in notifications:
+        events_list.append({
+            "id": f"notif-{n.id}",
+            "type": n.type,
+            "title": n.title,
+            "text": n.text,
+            "created_at": n.created_at.isoformat() if n.created_at else None
+        })
+        
+    events_list.sort(key=lambda x: x.get("created_at") or "", reverse=True)
+    return {"pvz_id": pvz_id, "has_active_shift": p.has_active_shift, "events": events_list}
+
+@router.post("/notifications/{n_id}/resolve")
+def resolve_access(n_id: int, data: ResolveAccessRequest, bg_tasks: BackgroundTasks, u: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    n = get_or_404(db, Notification, n_id)
+    if n.user_id != u.id: raise HTTPException(403)
+    if data.status not in {"approved", "rejected"}: raise HTTPException(400, "Invalid")
+    
+    n.status, n.read = data.status, True
+    
+    if n.type == "access_request" and n.requester_id and n.pvz_id:
+        pvz_obj = db.get(PVZ, n.pvz_id)
+        p_name = pvz_obj.name if pvz_obj else "ПВЗ"
+        is_approved = data.status == "approved"
+        
+        add_notification(
+            db, bg_tasks, n.requester_id, "Доступ предоставлен" if is_approved else "Доступ отклонен", 
+            f"Ваш запрос на доступ к ПВЗ «{p_name}» был {'одобрен' if is_approved else 'отклонен руководством'}.", 
+            "success" if is_approved else "error"
+        )
+        
+        if is_approved and (req_u := db.get(User, n.requester_id)):
+            req_u.selected_pvz_id, req_u.selected_pvz_expires_at = n.pvz_id, now_utc() + timedelta(hours=12)
+            if pvz_obj and pvz_obj.timezone:
+                req_u.timezone = pvz_obj.timezone
+            
+    db.commit()
+    return {"status": "ok"}
 
 ================================================================================
 FILE: app\routers\schedule.py
@@ -1621,47 +2200,144 @@ FILE: app\routers\shifts.py
 
 from datetime import datetime, timezone
 from typing import Literal
-from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks
+from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks, Query
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db, save_obj, get_or_404
-from app.core.security import get_current_user, get_manager_user, get_current_admin, now_utc
+from app.core.security import get_current_user, get_manager_user, get_current_admin, now_utc, ensure_utc
 from app.models.shift import Shift, ShiftRate
 from app.models.pvz import PVZ
 from app.models.user import User
-from app.models.common import SeasonalPrize
+from app.models.common import StandaloneFine, SeasonalPrize
 from app.schemas.shift import ShiftOut, ShiftOpenRequest, ShiftCloseRequest, ManualShiftRequest, UpdateShiftRatesRequest
 from app.services.push import add_notification
 from app.services.websocket import broadcast_pvz_shift_status, broadcast_data_update
-from app.services.shift_tasks import get_rate_for_role
+from app.services.shift_tasks import get_rate_for_role, _format_history, _format_prize_history
 from app.services.telegram import file_url
 
 router = APIRouter(tags=["Shifts"])
 
-# --- УНИВЕРСАЛЬНЫЙ СПИСОК СМЕН ---
-
 @router.get("/shifts")
 def get_unified_shifts(
     scope: Literal["my", "managed", "all"] = "my",
+    sort_by: str = "created_at",
+    order: Literal["asc", "desc"] = "desc",
+    month: str | None = Query(None),  # 👈 Добавлена поддержка фильтрации по месяцу "YYYY-MM"
     u: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
+    if u.role == "admin" and scope == "my":
+        scope = "all"
+
+    reverse = (order == "desc")
+
     if scope == "my":
-        return db.scalars(select(Shift).where(Shift.user_id == u.id).order_by(Shift.start_time.desc())).all()
-    elif scope in ("managed", "all"):
+        shifts = db.scalars(select(Shift).where(Shift.user_id == u.id)).all()
+        fines = db.scalars(select(StandaloneFine).where(StandaloneFine.user_id == u.id)).all()
+        prizes = db.scalars(select(SeasonalPrize).where(SeasonalPrize.user_id == u.id)).all()
+        
+        items = []
+        for s in shifts:
+            items.append((_format_history(s, True, db), s.start_time))
+        for f in fines:
+            items.append((_format_history(f, False, db), f.created_at))
+        for p in prizes:
+            items.append((_format_prize_history(p, db), p.created_at))
+            
+        def key_fn(x):
+            dct, dt = x
+            if sort_by in ("income", "calculated_salary"):
+                return float(dct.get("income", 0) or dct.get("amount", 0) or 0)
+            elif sort_by in ("fine_amount", "amount"):
+                return float(dct.get("fine_amount", 0) or dct.get("amount", 0) or 0)
+            elif sort_by in ("pvz", "pvz_name"):
+                return str(dct.get("pvz", "") or "")
+            elif sort_by in ("user", "userName", "user_full_name"):
+                return str(dct.get("userName", "") or "")
+            return dt or datetime.min.replace(tzinfo=timezone.utc)
+            
+        res = [x[0] for x in sorted(items, key=key_fn, reverse=reverse)]
+        if month:
+            res = [x for x in res if str(x.get("start_time") or x.get("created_at") or "").startswith(month) or str(x.get("date") or "").endswith(month)]
+        return res
+
+    elif scope == "managed":
         if u.role not in ("manager", "owner", "admin"):
             raise HTTPException(403, "Доступ запрещен")
-        return db.scalars(select(Shift).order_by(Shift.start_time.desc())).all()
+        stmt = select(Shift)
+        if u.role == "manager":
+            ids = db.scalars(select(PVZ.id).where(PVZ.is_active, PVZ.manager_user_id == u.id)).all()
+            uids_set = {u.id}
+            if ids:
+                uids = db.scalars(select(User.id).where(User.is_active, User.assigned_pvz_ids.overlap(list(ids)))).all()
+                uids_set.update(uids)
+            stmt = stmt.where(Shift.user_id.in_(list(uids_set)))
+            
+        sort_col_map = {
+            "id": Shift.id,
+            "created_at": Shift.created_at,
+            "start_time": Shift.start_time,
+            "date": Shift.start_time,
+            "end_time": Shift.end_time,
+            "income": Shift.income,
+            "box_count": Shift.box_count,
+            "fine_amount": Shift.fine_amount,
+            "pvz": Shift.pvz_name,
+            "pvz_name": Shift.pvz_name,
+            "user": Shift.user_full_name,
+            "userName": Shift.user_full_name,
+            "user_full_name": Shift.user_full_name,
+        }
+        col = sort_col_map.get(sort_by, Shift.id)
+        stmt = stmt.order_by(col.desc() if order == "desc" else col.asc())
+        shifts = db.scalars(stmt).all()
+        
+        out = []
+        for s in shifts:
+            formatted = _format_history(s, True, db)
+            if month:
+                s_date = str(formatted.get("start_time") or formatted.get("created_at") or "")
+                if not s_date.startswith(month):
+                    continue
+            out.append(formatted)
+        return out
+
+    elif scope == "all":
+        if u.role not in ("owner", "admin"):
+            raise HTTPException(403, "Доступ только для администраторов")
+        shifts = db.scalars(select(Shift)).all()
+        
+        out = []
+        for s in shifts:
+            formatted = _format_history(s, True, db)
+            if month:
+                s_date = str(formatted.get("start_time") or formatted.get("created_at") or "")
+                if not s_date.startswith(month):
+                    continue
+            out.append({
+                **formatted,
+                "total_hours": round(((ensure_utc(s.end_time) or now_utc()) - ensure_utc(s.start_time)).total_seconds()/3600, 2) if s.start_time else 0,
+                "calculated_salary": s.income
+            })
+            
+        def key_fn(x):
+            if sort_by in ("income", "calculated_salary"):
+                return float(x.get("income", 0) or x.get("amount", 0) or 0)
+            elif sort_by in ("fine_amount", "amount"):
+                return float(x.get("fine_amount", 0) or x.get("amount", 0) or 0)
+            elif sort_by in ("pvz", "pvz_name"):
+                return str(x.get("pvz", "") or "")
+            elif sort_by in ("user", "userName", "user_full_name"):
+                return str(x.get("userName", "") or "")
+            return x.get("created_at") or ""
+            
+        return sorted(out, key=key_fn, reverse=reverse)
 
 # --- СМЕНЫ ПВЗ ---
 
 @router.get("/shift/pvz/{pvz_id}")
-def get_pvz_shifts(
-    pvz_id: int, 
-    u: User = Depends(get_current_user), 
-    db: Session = Depends(get_db)
-):
+def get_pvz_shifts(pvz_id: int, u: User = Depends(get_current_user), db: Session = Depends(get_db)):
     shifts = db.scalars(select(Shift).where(Shift.pvz_id == pvz_id, Shift.status == "active")).all()
     return {
         "main_employee": next((s for s in shifts if s.shift_role == "main_employee"), None), 
@@ -1841,7 +2517,8 @@ def unified_delete_shift(
 # --- СТАВКИ СМЕН ---
 
 @router.get("/shift/rates")
-def get_shift_rates(u: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def get_shift_rates(db: Session = Depends(get_db)):
+    """Публичный эндпоинт для получения ставок смен."""
     return {
         "main_employee": get_rate_for_role(db, "main_employee"),
         "additional_employee": get_rate_for_role(db, "additional_employee")
@@ -1864,25 +2541,29 @@ FILE: app\routers\users.py
 
 import re
 from typing import Literal, List
+from datetime import timedelta
 from fastapi import APIRouter, Depends, HTTPException, File, UploadFile, BackgroundTasks
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db, save_obj, get_or_404
-from app.core.security import get_current_user, get_manager_user, get_current_admin
+from app.core.security import get_current_user, get_manager_user, get_current_admin, now_utc
 from app.models.user import User
 from app.models.shift import Shift
 from app.models.pvz import PVZ
 from app.models.common import SeasonalPrize
-from app.schemas.user import UserOut, UpdateProfileRequest, UpdateUserRoleRequest, SeasonalPrizeOut
+from app.schemas.user import (
+    UserOut, UpdateProfileRequest, UpdateUserRoleRequest, SeasonalPrizeOut,
+    UpdateLiteModeRequest, UpdateMenuPreferenceRequest, UpdateTimezoneRequest
+)
 from app.schemas.pvz import UpdateSelectedPvz, AssignEmployeeRequest
 from app.services.telegram import upload_avatar_to_telegram, delete_telegram_message, file_url
 from app.services.push import add_notification
+from app.core.config import validate_file
 
 router = APIRouter(tags=["Users"])
 
 def fetch_users_with_stats(db: Session, users: List[User]) -> List[UserOut]:
-    """Формирует полный UserOut со статистикой смен и сезонных премий."""
     if not users:
         return []
     user_ids = [u.id for u in users]
@@ -1925,10 +2606,37 @@ def fetch_users_with_stats(db: Session, users: List[User]) -> List[UserOut]:
             "main_shifts_count": main_counts.get(u.id, 0),
             "additional_shifts_count": add_counts.get(u.id, 0),
             "has_active_shift": u.id in active_shift_user_ids,
+            "has_pin_code": bool(u.pin_code_hash),
             "seasonal_prizes": prizes_map.get(u.id, [])
         })
         out_list.append(UserOut(**dump))
     return out_list
+
+def _assign_emp_logic(data: AssignEmployeeRequest, db: Session, bg_tasks: BackgroundTasks | None = None, manager_id: int | None = None):
+    pvz = get_or_404(db, PVZ, data.pvz_id, "ПВЗ не найден")
+    if manager_id and pvz.manager_user_id != manager_id:
+        raise HTTPException(403, "Не ваш ПВЗ")
+    
+    clean_req_phone = re.sub(r"\D", "", data.phone)
+    candidates = db.scalars(select(User).where(User.full_name == data.full_name)).all()
+    emp = next((u for u in candidates if re.sub(r"\D", "", u.phone or "") == clean_req_phone), None)
+
+    if not emp:
+        emp = db.scalar(select(User).where(User.full_name == data.full_name))
+
+    if not emp:
+        raise HTTPException(404, "Сотрудник с таким ФИО и телефоном не найден")
+
+    if data.pvz_id not in (emp.assigned_pvz_ids or []): 
+        emp.assigned_pvz_ids = (emp.assigned_pvz_ids or []) + [data.pvz_id]
+        
+    add_notification(
+        db, bg_tasks, emp.id, "Новое назначение на ПВЗ",
+        f"Вы были успешно прикреплены к ПВЗ «{pvz.name}».",
+        "success"
+    )
+    db.commit()
+    return {"status": "success"}
 
 @router.get("/auth/me", response_model=UserOut)
 def auth_me(u: User = Depends(get_current_user), db: Session = Depends(get_db)):
@@ -1942,6 +2650,7 @@ def update_profile(data: UpdateProfileRequest, u: User = Depends(get_current_use
 
 @router.post("/auth/avatar", response_model=UserOut)
 async def upload_avatar(file: UploadFile = File(...), u: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    await validate_file(file)
     caption = f"👤 Аватар пользователя\n🆔 ID: {u.id}\n📋 ФИО: {u.full_name or u.login}"
     file_id, msg_id = await upload_avatar_to_telegram(file, caption)
     if u.avatar_message_id: await delete_telegram_message(u.avatar_message_id)
@@ -1961,9 +2670,27 @@ def update_selected_pvz(req: UpdateSelectedPvz, u: User = Depends(get_current_us
     if req.pvz_id:
         p_obj = get_or_404(db, PVZ, req.pvz_id)
         if p_obj.timezone: u.timezone = p_obj.timezone
-    u.selected_pvz_id = req.pvz_id
+    u.selected_pvz_id, u.selected_pvz_expires_at = (req.pvz_id, now_utc() + timedelta(hours=12)) if req.pvz_id else (None, None)
     db.commit()
     return fetch_users_with_stats(db, [u])[0]
+
+@router.put("/users/me/lite-mode", response_model=UserOut)
+def update_lite_mode(data: UpdateLiteModeRequest, u: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    u.lite_mode = data.lite_mode
+    db.commit()
+    return fetch_users_with_stats(db, [u])[0]
+
+@router.put("/users/me/menu-preference", response_model=UserOut)
+def update_menu_preference(data: UpdateMenuPreferenceRequest, u: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    u.use_bottom_menu = data.use_bottom_menu
+    db.commit()
+    return fetch_users_with_stats(db, [u])[0]
+
+@router.put("/users/me/timezone")
+def update_user_timezone(data: UpdateTimezoneRequest, u: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    u.timezone = data.timezone
+    db.commit()
+    return {"status": "success", "timezone": u.timezone}
 
 @router.get("/users", response_model=list[UserOut])
 def get_unified_users(
@@ -1986,6 +2713,27 @@ def admin_update_role(data: UpdateUserRoleRequest, bg_tasks: BackgroundTasks, db
     add_notification(db, bg_tasks, u.id, "Изменение должности", f"Ваша должность изменена на: {data.role}.", "info")
     db.commit()
     return {"success": True, "role": u.role}
+
+@router.post("/admin/assign_employee")
+def admin_assign_employee(data: AssignEmployeeRequest, bg_tasks: BackgroundTasks, db: Session = Depends(get_db), adm: str = Depends(get_current_admin)): 
+    return _assign_emp_logic(data, db, bg_tasks)
+
+@router.post("/manager/assign_employee")
+def mgr_assign_employee(data: AssignEmployeeRequest, bg_tasks: BackgroundTasks, db: Session = Depends(get_db), u: User = Depends(get_manager_user)): 
+    return _assign_emp_logic(data, db, bg_tasks, u.id if u.role == "manager" else None)
+
+@router.delete("/manager/remove_employee_access/{u_id}/{p_id}")
+def mgr_rem_emp_access(u_id: int, p_id: int, bg_tasks: BackgroundTasks, db: Session = Depends(get_db), u: User = Depends(get_manager_user)):
+    emp, pvz = get_or_404(db, User, u_id), get_or_404(db, PVZ, p_id)
+    if u.role == "manager" and pvz.manager_user_id != u.id: raise HTTPException(403, "Вы не руководитель")
+    
+    if p_id in (emp.assigned_pvz_ids or []):
+        emp.assigned_pvz_ids = [p for p in (emp.assigned_pvz_ids or []) if p != p_id]
+        if emp.selected_pvz_id == p_id: emp.selected_pvz_id, emp.selected_pvz_expires_at = None, None
+        add_notification(db, bg_tasks, emp.id, "Доступ к ПВЗ отозван", f"Доступ к ПВЗ «{pvz.name}» отозван руководителем.", "error")
+        db.commit()
+        return {"status": "success"}
+    return {"status": "info"}
 
 ================================================================================
 FILE: app\routers\__init__.py
@@ -2490,6 +3238,7 @@ FILE: app\services\push.py
 ================================================================================
 
 import json
+import asyncio
 import anyio
 from urllib.parse import urlparse
 from datetime import datetime, timezone
@@ -2579,7 +3328,7 @@ def add_notification(
         bg_tasks.add_task(dispatch_web_pushes, user_id, title, text_data, n.id, n_type)
     else:
         try:
-            loop = anyio.get_running_loop()
+            loop = asyncio.get_running_loop()
             if loop.is_running():
                 loop.create_task(anyio.to_thread.run_sync(dispatch_web_pushes, user_id, title, text_data, n.id, n_type))
         except RuntimeError:
@@ -2602,7 +3351,7 @@ def add_notification(
     )
 
     try:
-        loop = anyio.get_running_loop()
+        loop = asyncio.get_running_loop()
         if loop.is_running():
             loop.create_task(ws_service.manager.send_to_user(user_id, ws_payload))
             return n
@@ -2611,7 +3360,7 @@ def add_notification(
 
     if ws_service.MAIN_LOOP and ws_service.MAIN_LOOP.is_running():
         try:
-            anyio.run_coroutine_threadsafe(ws_service.manager.send_to_user(user_id, ws_payload), ws_service.MAIN_LOOP)
+            asyncio.run_coroutine_threadsafe(ws_service.manager.send_to_user(user_id, ws_payload), ws_service.MAIN_LOOP)
         except Exception as ws_err:
             print(f"[WS-DISPATCH-ERROR] Ошибка отправки WebSocket: {ws_err}")
 
@@ -2622,13 +3371,17 @@ FILE: app\services\shift_tasks.py
 ================================================================================
 
 import asyncio
+import re
 from datetime import datetime, timedelta, timezone
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from app.core.database import SessionLocal
+from app.core.config import SHIFT_KEYS
 from app.models.pvz import PVZ
 from app.models.shift import Shift, ShiftRate
+from app.models.common import StandaloneFine, SeasonalPrize
+from app.schemas.shift import ShiftStats
 from app.services.push import add_notification
 
 def get_tz_offset_hours(tz_name: str | None) -> int:
@@ -2655,10 +3408,127 @@ def get_tz_offset_hours(tz_name: str | None) -> int:
 def get_safe_tz(tz_name: str | None) -> timezone:
     return timezone(timedelta(hours=get_tz_offset_hours(tz_name)))
 
+def format_season_text_ru(season_key: str) -> str:
+    if not season_key:
+        return ""
+    parts = season_key.split("-")
+    if len(parts) < 2:
+        return season_key
+    year, q_key = parts[0], parts[1]
+    quarters_map = {"Q1": "I Квартал", "Q2": "II Квартал", "Q3": "III Квартал", "Q4": "IV Квартал"}
+    q_name = quarters_map.get(q_key, q_key)
+    
+    role_name = ""
+    if len(parts) >= 3:
+        role = parts[2]
+        if role == "main_employee": role_name = "Основной сотрудник"
+        elif role == "additional_employee": role_name = "Дополнительный сотрудник"
+            
+    return f"{q_name} {year} ({role_name})" if role_name else f"{q_name} {year}"
+
+def is_valid_timezone_name(tz_name: str) -> bool:
+    try:
+        from zoneinfo import ZoneInfo
+        ZoneInfo(tz_name)
+        return True
+    except Exception:
+        pattern = re.compile(r"^[A-Za-z0-9_\-]+(/[A-Za-z0-9_\-]+)+$")
+        return bool(pattern.match(tz_name))
+
+def localize_datetime(dt: datetime | None, tz_name: str | None) -> datetime | None:
+    if not dt: return None
+    if dt.tzinfo is None: dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(get_safe_tz(tz_name))
+
 def get_rate_for_role(db: Session, role: str | None) -> int:
     role = role or "main_employee"
     rate_obj = db.scalar(select(ShiftRate).where(ShiftRate.role == role))
     return rate_obj.rate if rate_obj else 0
+
+def shift_stats(obj) -> dict:
+    return {k: getattr(obj, k, 0) for k in SHIFT_KEYS}
+
+def _format_prize_history(p: SeasonalPrize, db: Session | None = None) -> dict:
+    is_seasonal = bool(p.rank and p.rank > 0 and p.season and p.season != "Премия")
+    return {
+        "id": f"prize-{p.id}",
+        "item_type": "prize",
+        "user_id": p.user_id,
+        "userName": p.user_full_name,
+        "amount": p.amount,
+        "congratulations": p.congratulations,
+        "season": p.season if is_seasonal else "Премия",
+        "rank": p.rank if is_seasonal else 0,
+        "is_seasonal": is_seasonal,
+        "date": p.created_at.strftime("%d.%m.%Y") if p.created_at else "",
+        "start": p.created_at.strftime("%H:%M") if p.created_at else "",
+        "created_at": p.created_at.isoformat() if p.created_at else None,
+        "sortDate": p.created_at.isoformat() if p.created_at else None,
+        "status": "closed",
+        "pvz": "Сезонная премия" if is_seasonal else "Премия"
+    }
+
+def _format_history(item: Shift | StandaloneFine, is_shift: bool, db: Session | None = None) -> dict:
+    start_time_raw = item.start_time if is_shift else item.created_at
+    end_time_raw = getattr(item, "end_time", None)
+    
+    def format_iso(dt: datetime | None) -> str | None:
+        if not dt:
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.isoformat()
+
+    shift_date_str = None
+    shift_pvz_name = None
+    shift_start_time_iso = None
+    shift_fines_list = []
+    
+    if not is_shift and db and getattr(item, "shift_id", None):
+        shift = db.get(Shift, item.shift_id)
+        if shift:
+            shift_start_time_iso = format_iso(shift.start_time)
+            shift_date_str = shift.start_time.strftime("%d.%m.%Y") if shift.start_time else None
+            shift_pvz_name = shift.pvz_name
+    elif is_shift and db:
+        sf_list = db.scalars(select(StandaloneFine).where(StandaloneFine.shift_id == item.id)).all()
+        shift_fines_list = [
+            {
+                "id": f.id, 
+                "amount": f.amount, 
+                "reason": f.reason, 
+                "created_at": format_iso(f.created_at)
+            }
+            for f in sf_list
+        ]
+
+    base = {
+        "id": f"{'shift' if is_shift else 'fine'}-{item.id}", 
+        "item_type": "shift" if is_shift else "fine",
+        "user_id": item.user_id,
+        "pvz": getattr(item, "pvz_name", "Штраф (Вне смены)"), 
+        "date": start_time_raw.strftime("%d.%m.%Y") if start_time_raw else "", 
+        "start": start_time_raw.strftime("%H:%M") if start_time_raw else "", 
+        "end": end_time_raw.strftime("%H:%M") if end_time_raw else None,
+        "start_time": format_iso(start_time_raw),
+        "end_time": format_iso(end_time_raw),
+        "created_at": format_iso(item.created_at) if hasattr(item, "created_at") else format_iso(start_time_raw),
+        "income": getattr(item, "income", 0), 
+        "userName": item.user_full_name,
+        "status": getattr(item, "status", "closed"), 
+        "is_forced": False,
+        "shift_role": getattr(item, "shift_role", None), 
+        "rating": getattr(item, "rating", None),
+        "fine_amount": getattr(item, "fine_amount", getattr(item, "amount", 0)), 
+        "fine_reason": getattr(item, "fine_reason", getattr(item, "reason", "")),
+        "is_manual": getattr(item, "is_manual", False) if is_shift else False,
+        "shift_id": getattr(item, "shift_id", None),
+        "shift_date": shift_date_str,
+        "shift_pvz": shift_pvz_name,
+        "shift_start_time": shift_start_time_iso,
+        "fines": shift_fines_list
+    }
+    return {**base, **(shift_stats(item) if is_shift else ShiftStats().model_dump())}
 
 async def auto_close_expired_shifts():
     db = SessionLocal()
@@ -3155,7 +4025,6 @@ ZHuNM/m0TXt2wTTPL7JH2YC0gPz/BvvSzjksgzU5rLbRyUKQkgU=
 FILE: max_bot\bot.py
 ================================================================================
 
-# File: max_bot/bot.py
 import asyncio
 import aiohttp
 import os
@@ -3168,12 +4037,10 @@ from certs_loader import init_russian_certs
 
 init_russian_certs()
 
-# === ГЛОБАЛЬНЫЙ КЭШ SSL И ПОСТОЯННОЙ СЕССИИ (KEEP-ALIVE) ===
 _ssl_context_cache = None
 _shared_session = None
 
 def get_ssl_context():
-    """Возвращает кэшированный SSL-контекст (считывает диск только один раз)."""
     global _ssl_context_cache
     if _ssl_context_cache is None:
         combined_pem = "/tmp/combined_ca_certs.pem"
@@ -3184,7 +4051,6 @@ def get_ssl_context():
     return _ssl_context_cache
 
 def get_session() -> aiohttp.ClientSession:
-    """Возвращает постоянную сессию (Keep-Alive) для мгновенной отправки сообщений."""
     global _shared_session
     if _shared_session is None or _shared_session.closed:
         connector = aiohttp.TCPConnector(ssl=get_ssl_context())
@@ -3192,7 +4058,6 @@ def get_session() -> aiohttp.ClientSession:
     return _shared_session
 
 async def close_session() -> None:
-    """Закрытие сессий при остановке приложения (для чистоты ресурсов)."""
     global _shared_session
     if _shared_session and not _shared_session.closed:
         await _shared_session.close()
@@ -3202,25 +4067,26 @@ async def close_session() -> None:
     except Exception:
         pass
 
-# ==========================================================
-
-from max_config import MAX_TOKEN, BACKEND_URL, BOT_INTERNAL_KEY, logger, SHIFTS_PER_PAGE, MAX_API_URL, REUSE_TELEGRAM_ENDPOINTS
+from max_config import (
+    MAX_TOKEN, BACKEND_URL, BOT_INTERNAL_KEY, logger, SHIFTS_PER_PAGE,
+    FINES_PER_PAGE, PRIZES_PER_PAGE, MAX_API_URL, REUSE_TELEGRAM_ENDPOINTS
+)
 from max_utils import (
-    fetch_profile, fetch_shifts, fetch_fines, format_profile, safe_value,
+    fetch_profile, fetch_shifts, fetch_fines, fetch_prizes, format_profile, safe_value,
     get_months_from_shifts, filter_shifts_by_month, month_label, format_shift_details,
     build_salary_sheet, get_timezone_by_coords, update_profile_timezone,
-    verify_contact_hash, extract_phone_from_vcf, fetch_profile_by_phone, bind_max_id_by_phone,
+    verify_contact_hash, extract_phone_from_vcf, bind_max_id_by_phone,
     get_backend_session
 )
 from max_keyboards import (
     main_menu_keyboard, site_keyboard, bind_keyboard, back_keyboard,
     profile_keyboard, months_keyboard, shift_detail_keyboard, shifts_list_keyboard,
-    salary_period_keyboard, fines_list_keyboard, fine_detail_keyboard, request_auth_keyboard,
+    salary_period_keyboard, fines_list_keyboard, fine_detail_keyboard,
+    prizes_list_keyboard, prize_detail_keyboard, request_auth_keyboard,
     request_location_keyboard
 )
 
 async def send_message_async(user_id: int, text: str, attachments: list = None) -> dict:
-    """Асинхронная отправка НОВОГО сообщения через постоянную сессию."""
     url = f"{MAX_API_URL}/messages"
     params = {"user_id": user_id}
     headers = {
@@ -3246,10 +4112,6 @@ async def send_message_async(user_id: int, text: str, attachments: list = None) 
         return {}
 
 async def send_or_edit_message_async(user_id: int, text: str, attachments: list = None, mid: str = None) -> dict:
-    """
-    Универсальная функция: редактирует существующее сообщение через постоянную сессию (если передан mid),
-    иначе отправляет новое сообщение.
-    """
     if not mid:
         return await send_message_async(user_id, text, attachments)
 
@@ -3283,7 +4145,6 @@ async def send_or_edit_message_async(user_id: int, text: str, attachments: list 
         return await send_message_async(user_id, text, attachments)
 
 async def get_updates_async() -> dict:
-    """Асинхронный опрос обновлений (Long Polling)."""
     url = f"{MAX_API_URL}/updates"
     headers = {
         "Authorization": MAX_TOKEN,
@@ -3377,7 +4238,6 @@ async def show_fines_list(user_id: int, page: int = 0, mid: str = None) -> None:
         await send_or_edit_message_async(user_id, text, back_keyboard(), mid)
         return
 
-    FINES_PER_PAGE = 5
     total_pages = ceil(len(fines) / FINES_PER_PAGE)
     page = max(0, min(page, total_pages - 1))
 
@@ -3395,6 +4255,34 @@ async def show_fines_list(user_id: int, page: int = 0, mid: str = None) -> None:
         user_id,
         text,
         fines_list_keyboard(page_items, page, total_pages),
+        mid
+    )
+
+async def show_prizes_list(user_id: int, page: int = 0, mid: str = None) -> None:
+    prizes = await fetch_prizes(str(user_id))
+
+    if not prizes:
+        text = "🏆 <b>Ваши премии и поощрения</b>\n\nУ вас пока нет зафиксированных наград или премий."
+        await send_or_edit_message_async(user_id, text, back_keyboard(), mid)
+        return
+
+    total_pages = ceil(len(prizes) / PRIZES_PER_PAGE)
+    page = max(0, min(page, total_pages - 1))
+
+    start = page * PRIZES_PER_PAGE
+    end = start + PRIZES_PER_PAGE
+    page_items = prizes[start:end]
+
+    text = (
+        "🏆 <b>Ваши премии и награды</b>\n"
+        "Выберите премию для отображения деталей начисления:\n\n"
+        f"📄 Страница {page + 1} из {total_pages}"
+    )
+
+    await send_or_edit_message_async(
+        user_id,
+        text,
+        prizes_list_keyboard(page_items, page, total_pages),
         mid
     )
 
@@ -3416,27 +4304,51 @@ async def show_fine_detail(user_id: int, fine_id: int, page: int, mid: str = Non
         await send_or_edit_message_async(user_id, "❌ Штраф не найден в системе.", None, mid)
         return
 
-    amount = int(fine.get("amount", 0))
+    amount = int(fine.get("amount", 0) or fine.get("fine_amount", 0))
     text = (
         f"💸 <b>Штраф #{fine['id']}</b>\n"
         "━━━━━━━━━━━━━━━━━━━\n"
         f"💰 <b>Сумма удержания:</b> {amount:,} ₽\n"
-        f"📅 <b>Дата начисления:</b> {fine['created_at']}\n"
-        f"📝 <b>Причина:</b> <i>{fine['reason']}</i>\n"
+        f"📅 <b>Дата начисления:</b> {fine.get('created_at') or fine.get('date', '—')}\n"
+        f"📝 <b>Причина:</b> <i>{fine.get('reason') or fine.get('fine_reason', '—')}</i>\n"
         "━━━━━━━━━━━━━━━━━━━\n"
         "📌 <b>Детализация привязки:</b>\n"
     )
     if fine.get("shift_id"):
         text += (
             f"• Тип: Смена на ПВЗ\n"
-            f"• Пункт: {fine['pvz_name']}\n"
-            f"• Смена от: {fine['shift_date']}\n"
+            f"• Пункт: {fine.get('pvz_name', 'ПВЗ')}\n"
+            f"• Смена от: {fine.get('shift_date', '—')}\n"
         )
     else:
         text += "• Тип: Начислено вне рабочей смены\n"
     text += "━━━━━━━━━━━━━━━━━━━"
 
     await send_or_edit_message_async(user_id, text, fine_detail_keyboard(page), mid)
+
+async def show_prize_detail(user_id: int, prize_id: int, page: int, mid: str = None) -> None:
+    prizes = await fetch_prizes(str(user_id))
+    prize = next((p for p in prizes if p["id"] == prize_id), None)
+
+    if not prize:
+        await send_or_edit_message_async(user_id, "❌ Премия не найдена в системе.", None, mid)
+        return
+
+    amount = int(prize.get("amount", 0))
+    rank = prize.get("rank", 0)
+    rank_str = f" (#{rank} место)" if rank > 0 else ""
+    
+    text = (
+        f"🏆 <b>Премия #{prize['id']}</b>\n"
+        "━━━━━━━━━━━━━━━━━━━\n"
+        f"🎉 <b>Категория:</b> {prize.get('season', 'Премия')}{rank_str}\n"
+        f"💰 <b>Размер премии:</b> +{amount:,} ₽\n"
+        f"📅 <b>Дата выплат:</b> {prize.get('created_at') or prize.get('date', '—')}\n"
+        f"📝 <b>Повод / Поздравление:</b>\n<i>{prize.get('congratulations') or prize.get('reason', '—')}</i>\n"
+        "━━━━━━━━━━━━━━━━━━━"
+    )
+
+    await send_or_edit_message_async(user_id, text, prize_detail_keyboard(page), mid)
 
 async def show_salary_sheet_menu(user_id: int, mid: str = None) -> None:
     await send_or_edit_message_async(
@@ -3449,29 +4361,26 @@ async def show_salary_sheet_menu(user_id: int, mid: str = None) -> None:
 async def handle_salary_sheet(user_id: int, period_type: str, mid: str = None) -> None:
     shifts = await fetch_shifts(str(user_id))
     fines = await fetch_fines(str(user_id))
+    prizes = await fetch_prizes(str(user_id))
 
-    if not shifts:
+    if not shifts and not prizes:
         await send_or_edit_message_async(
             user_id,
-            "❌ <b>Данные не найдены</b>\n\nЗа выбранный период рабочие смены в системе отсутствуют.",
+            "❌ <b>Данные не найдены</b>\n\nЗа выбранный период рабочие смены и начисления отсутствуют.",
             back_keyboard("salary_sheet"),
             mid
         )
         return
 
-    text = build_salary_sheet(shifts, fines, period_type)
+    text = build_salary_sheet(shifts, fines, prizes, period_type)
     await send_or_edit_message_async(user_id, text, back_keyboard("salary_sheet"), mid)
 
 async def process_binding(user_id: int, token: str, mid: str = None) -> None:
     headers = {"X-Bot-Key": BOT_INTERNAL_KEY} if BOT_INTERNAL_KEY else {}
     timeout = aiohttp.ClientTimeout(total=12)
 
-    if REUSE_TELEGRAM_ENDPOINTS:
-        route = "telegram-bind"
-        payload = {"token": token, "telegram_id": str(user_id)}
-    else:
-        route = "max-bind"
-        payload = {"token": token, "max_id": str(user_id)}
+    route = "telegram-bind" if REUSE_TELEGRAM_ENDPOINTS else "max-bind"
+    payload = {"token": token, "telegram_id" if REUSE_TELEGRAM_ENDPOINTS else "max_id": str(user_id)}
 
     try:
         session = get_session()
@@ -3492,7 +4401,7 @@ async def process_binding(user_id: int, token: str, mid: str = None) -> None:
                 error_data = await response.json()
                 error_detail = safe_value(error_data.get("detail"), "Неизвестная ошибка")
             except Exception:
-                error_detail = f"Неизвестная ошибка на сервере (код {response.status})"
+                error_detail = f"Ошибка на сервере (код {response.status})"
 
             await send_or_edit_message_async(
                 user_id,
@@ -3505,22 +4414,17 @@ async def process_binding(user_id: int, token: str, mid: str = None) -> None:
         await send_or_edit_message_async(user_id, "❌ <b>Не удалось связаться с удаленным сервером.</b>", back_keyboard(), mid)
 
 async def process_bot_started(update: dict) -> None:
-    """Обработка события первого запуска бота или перехода по диплинку."""
     user_id = update.get("user_id") or update.get("user", {}).get("user_id") or update.get("chat_id")
     payload = update.get("payload")
 
-    if not user_id:
-        return
+    if not user_id: return
 
     if payload:
         token = str(payload).strip()
-        
-        # Если перешли с формы входа/регистрации на сайте
         if token.startswith("login_"):
             session_token = token.replace("login_", "")
             session = get_backend_session()
             try:
-                # Связываем сессию на сайте с max_id пользователя
                 await session.post(
                     f"{BACKEND_URL}/auth/max-login-associate",
                     json={"token": session_token, "max_id": str(user_id)},
@@ -3537,7 +4441,6 @@ async def process_bot_started(update: dict) -> None:
             )
             return
 
-        # Иначе — обычная привязка по токену confirm_bind
         await send_message_async(
             user_id,
             "Вы перешли по защищенной ссылке авторизации с сайта.\n\n"
@@ -3547,23 +4450,18 @@ async def process_bot_started(update: dict) -> None:
     else:
         await show_start_screen(user_id)
 
-# === ОБРАБОТЧИКИ СОБЫТИЙ ===
-
 async def process_message(message: dict) -> None:
     sender = message.get("sender", {})
-    if sender.get("is_bot"):
-        return
+    if sender.get("is_bot"): return
 
     user_id = sender.get("user_id")
-    if not user_id:
-        return
+    if not user_id: return
 
     attachments = message.get("attachments", []) or message.get("body", {}).get("attachments", []) or []
     for attach in attachments:
         if attach.get("type") == "location":
             payload = attach.get("payload", {})
-            lat = payload.get("latitude")
-            lon = payload.get("longitude")
+            lat, lon = payload.get("latitude"), payload.get("longitude")
             if lat is None or lon is None:
                 await send_message_async(user_id, "❌ Не удалось считать GPS координаты.")
                 return
@@ -3589,8 +4487,7 @@ async def process_message(message: dict) -> None:
 
         elif attach.get("type") == "contact":
             payload = attach.get("payload", {})
-            vcf_info = payload.get("vcf_info")
-            received_hash = payload.get("hash")
+            vcf_info, received_hash = payload.get("vcf_info"), payload.get("hash")
 
             if not vcf_info or not received_hash:
                 await send_message_async(user_id, "❌ Передан некорректный формат контакта.")
@@ -3605,27 +4502,11 @@ async def process_message(message: dict) -> None:
                 await send_message_async(user_id, "❌ Не удалось распознать номер телефона.")
                 return
 
-            # Отправляем быстрое промежуточное сообщение в чат
             await send_message_async(user_id, "🔄 <i>Проверяю данные и отправляю номер телефона на сайт...</i>")
-
-            # Логируем отправку запроса
-            logger.info(f"[BOT CONTACT] Отправка контакта на бэкенд. Телефон: {phone}, User ID: {user_id}")
-            
             res_data = await bind_max_id_by_phone(phone, str(user_id))
-            
-            # Логируем полученный ответ
-            logger.info(f"[BOT CONTACT] Результат от бэкенда: {res_data}")
 
             if res_data:
-                # Если утилита вернула True (старый код utils), логируем это предупреждение
-                if isinstance(res_data, bool):
-                    logger.warning("[BOT CONTACT] ВНИМАНИЕ: max_utils.py всё ещё возвращает bool, а не dict!")
-                    await send_message_async(user_id, "❌ Ошибка: утилиты бота не обновились на сервере.")
-                    return
-
                 status = res_data.get("status")
-                logger.info(f"[BOT CONTACT] Обработка статуса сессии: {status}")
-                
                 if status == "ok":
                     name = res_data.get("full_name", "Сотрудник")
                     session_active = res_data.get("session_active", False)
@@ -3648,7 +4529,6 @@ async def process_message(message: dict) -> None:
                             login_keyboard
                         )
                     else:
-                        # Обычная привязка по кнопке из бота (просто /start без активного сеанса на сайте)
                         await send_message_async(
                             user_id,
                             f"🎉 <b>Успешно!</b>\n\n"
@@ -3674,10 +4554,8 @@ async def process_message(message: dict) -> None:
                         reg_keyboard
                     )
                 else:
-                    logger.warning(f"[BOT CONTACT] Получен неизвестный статус: {status}")
-                    await send_message_async(user_id, f"❌ Неизвестный ответ бэкенда (статус: {status}).")
+                    await send_message_async(user_id, f"❌ Неизвестный ответ бэкенда.")
             else:
-                logger.error("[BOT CONTACT] Запрос к бэкенду вернул пустой ответ (None).")
                 await send_message_async(user_id, "❌ Не удалось связать аккаунт на сервере.")
             return
 
@@ -3687,7 +4565,6 @@ async def process_message(message: dict) -> None:
     if parts and parts[0].lower() in ["/start", "старт"]:
         if len(parts) >= 2:
             token = parts[1].strip()
-            
             if token.startswith("login_"):
                 session_token = token.replace("login_", "")
                 session = get_backend_session()
@@ -3718,24 +4595,22 @@ async def process_message(message: dict) -> None:
         await show_start_screen(user_id)
         return
 
-    elif text.lower() == "/profile":
+    elif text.lower() in ["/profile", "профиль"]:
         await show_profile(user_id)
 
-    elif text.lower() == "/shifts":
+    elif text.lower() in ["/shifts", "смены"]:
         await show_months_menu(user_id)
 
-    elif text.lower() == "/fines":
+    elif text.lower() in ["/fines", "штрафы"]:
         await show_fines_list(user_id, 0)
+
+    elif text.lower() in ["/prizes", "премии", "награды"]:
+        await show_prizes_list(user_id, 0)
 
 async def process_callback(callback: dict, mid: str = None) -> None:
     payload = callback.get("payload", "")
-    user_id = (
-        callback.get("user", {}).get("user_id") 
-        or callback.get("user_id") 
-        or callback.get("chat_id")
-    )
-    if not user_id or not payload:
-        return
+    user_id = callback.get("user", {}).get("user_id") or callback.get("user_id") or callback.get("chat_id")
+    if not user_id or not payload: return
 
     if payload == "my_profile":
         await show_profile(user_id, mid)
@@ -3743,6 +4618,8 @@ async def process_callback(callback: dict, mid: str = None) -> None:
         await show_months_menu(user_id, mid)
     elif payload == "my_fines":
         await show_fines_list(user_id, 0, mid)
+    elif payload == "my_prizes":
+        await show_prizes_list(user_id, 0, mid)
     elif payload == "salary_sheet":
         await show_salary_sheet_menu(user_id, mid)
     elif payload == "back_to_start":
@@ -3755,34 +4632,34 @@ async def process_callback(callback: dict, mid: str = None) -> None:
     elif payload.startswith("shifts_page:"):
         try:
             _, month, page_str = payload.split(":")
-            page = int(page_str)
-        except ValueError:
-            return
-        await show_month_shifts(user_id, month, page, mid)
+            await show_month_shifts(user_id, month, int(page_str), mid)
+        except ValueError: pass
     elif payload.startswith("fines_page:"):
         try:
-            page = int(payload.split(":")[1])
-        except ValueError:
-            return
-        await show_fines_list(user_id, page, mid)
+            await show_fines_list(user_id, int(payload.split(":")[1]), mid)
+        except ValueError: pass
+    elif payload.startswith("prizes_page:"):
+        try:
+            await show_prizes_list(user_id, int(payload.split(":")[1]), mid)
+        except ValueError: pass
     elif payload.startswith("confirm_bind:"):
         token = payload.split(":", 1)[1]
         await process_binding(user_id, token, mid)
     elif payload.startswith("shift_detail:"):
         try:
             _, shift_id, month, page = payload.split(":")
-            page = int(page)
-        except ValueError:
-            return
-        await show_shift_detail(user_id, shift_id, month, page, mid)
+            await show_shift_detail(user_id, shift_id, month, int(page), mid)
+        except ValueError: pass
     elif payload.startswith("fine_detail:"):
         try:
             _, fine_id_str, page_str = payload.split(":")
-            fine_id = int(fine_id_str)
-            page = int(page_str)
-        except ValueError:
-            return
-        await show_fine_detail(user_id, fine_id, page, mid)
+            await show_fine_detail(user_id, int(fine_id_str), int(page_str), mid)
+        except ValueError: pass
+    elif payload.startswith("prize_detail:"):
+        try:
+            _, prize_id_str, page_str = payload.split(":")
+            await show_prize_detail(user_id, int(prize_id_str), int(page_str), mid)
+        except ValueError: pass
     elif payload.startswith("salary_period:"):
         period_type = payload.split(":")[1]
         await handle_salary_sheet(user_id, period_type, mid)
@@ -3797,8 +4674,6 @@ async def run_loop() -> None:
             if updates:
                 for update in updates:
                     update_type = update.get("update_type")
-                    logger.info(f"[RAW UPDATE] Получено событие типа: {update_type}")
-
                     if update_type == "bot_started":
                         await process_bot_started(update)
                     elif "callback" in update or update_type in ("callback", "callback_query", "message_callback"):
@@ -3841,28 +4716,23 @@ def init_russian_certs():
     sub_ca = certs_dir / "russian_trusted_sub_ca_pem.crt"
     
     if root_ca.exists() or sub_ca.exists():
-        # Использование системной временной папки (кроссплатформенно: Windows и Linux/Render)
         temp_dir = Path(tempfile.gettempdir())
         temp_dir.mkdir(parents=True, exist_ok=True)
         combined_pem = temp_dir / "combined_ca_certs.pem"
         
         try:
-            # Читаем стандартные доверенные сертификаты Python
             with open(certifi.where(), "r", encoding="utf-8") as f:
                 standard_certs = f.read()
                 
-            # Читаем российские сертификаты
             russian_certs = ""
             for cert_file in [root_ca, sub_ca]:
                 if cert_file.exists():
                     with open(cert_file, "r", encoding="utf-8") as f:
                         russian_certs += "\n" + f.read()
             
-            # Сохраняем все вместе во временный файл
             with open(combined_pem, "w", encoding="utf-8") as f:
                 f.write(standard_certs + russian_certs)
             
-            # Принудительно заставляем certifi отдавать наш новый путь
             certifi.where = lambda: str(combined_pem)
             
             os.environ["SSL_CERT_FILE"] = str(combined_pem)
@@ -3877,7 +4747,6 @@ def init_russian_certs():
 FILE: max_bot\max_config.py
 ================================================================================
 
-# File: max_bot/max_config.py
 import os
 import logging
 from dotenv import load_dotenv
@@ -3891,16 +4760,16 @@ logging.basicConfig(
 )
 logger = logging.getLogger("max_bot")
 
-MAX_TOKEN = os.getenv("MAX_TOKEN", "")
-# По умолчанию используем локальный сетевой адрес контейнера для мгновенной связи с базой данных
+MAX_TOKEN = os.getenv("MAX_BOT_TOKEN") or os.getenv("MAX_TOKEN", "f9LHodD0cOJvm09n1-yZArz9WOQ9ifORT8eDA-ufZlGas2tKq0PKnv_gI2JG51eq6IJjP155Hm9x756IlRom")
 BACKEND_URL = os.getenv("BACKEND_URL", "https://nikelpoint-backend.onrender.com").rstrip("/")
 BOT_INTERNAL_KEY = os.getenv("INTERNAL_BOT_KEY", "")
-SITE_URL = os.getenv("SITE_URL", "http://127.0.0.1:5173")
+SITE_URL = os.getenv("SITE_URL", "https://nikelpoint-frontend.vercel.app")
 
 SHIFTS_PER_PAGE = 5
+FINES_PER_PAGE = 5
+PRIZES_PER_PAGE = 5
 MAX_API_URL = "https://platform-api2.max.ru"
 
-# По умолчанию False, чтобы Телеграм и MAX-аккаунты не затирали друг друга в UNIQUE-полях БД
 REUSE_TELEGRAM_ENDPOINTS = os.getenv("REUSE_TELEGRAM_ENDPOINTS", "False").lower() in ("true", "1", "yes")
 
 if not MAX_TOKEN:
@@ -3928,7 +4797,10 @@ def main_menu_keyboard() -> list[dict]:
     buttons = [
         [{"type": "callback", "text": "👤 Мой профиль", "payload": "my_profile"}],
         [{"type": "callback", "text": "📅 Мои смены", "payload": "my_shifts"}],
-        [{"type": "callback", "text": "💸 Мои штрафы", "payload": "my_fines"}],
+        [
+            {"type": "callback", "text": "💸 Мои штрафы", "payload": "my_fines"},
+            {"type": "callback", "text": "🏆 Мои премии", "payload": "my_prizes"}
+        ],
         [{"type": "callback", "text": "💰 Расчётный лист", "payload": "salary_sheet"}]
     ]
     return make_inline_keyboard(buttons)
@@ -3953,7 +4825,6 @@ def back_keyboard(callback_data: str = "back_to_start") -> list[dict]:
     return make_inline_keyboard(buttons)
 
 def profile_keyboard() -> list[dict]:
-    # MAX позволяет вызывать определение геопозиции непосредственно через inline-кнопку
     buttons = [
         [{"type": "link", "text": "🌐 Открыть сайт", "url": SITE_URL}],
         [{"type": "request_geo_location", "text": "📍 Обновить пояс по GPS"}],
@@ -3962,7 +4833,6 @@ def profile_keyboard() -> list[dict]:
     return make_inline_keyboard(buttons)
 
 def request_auth_keyboard() -> list[dict]:
-    # Интеграция кнопки запроса подтвержденного контакта для моментального входа
     buttons = [
         [{"type": "request_contact", "text": "📱 Войти по номеру телефона"}],
         [{"type": "link", "text": "🌐 Перейти на сайт", "url": SITE_URL}]
@@ -3991,11 +4861,11 @@ def shifts_list_keyboard(
     buttons = []
 
     for shift in shifts:
-        date_short = ".".join(shift["date"].split(".")[:2])
+        date_short = ".".join(shift["date"].split(".")[:2]) if "date" in shift else "—"
         buttons.append([
             {
                 "type": "callback",
-                "text": f"📅 {date_short} • {shift['pvz']} • {int(shift['income'])} ₽",
+                "text": f"📅 {date_short} • {shift.get('pvz', 'ПВЗ')} • {int(shift.get('income', 0))} ₽",
                 "payload": f"shift_detail:{shift['id']}:{month}:{page}"
             }
         ])
@@ -4022,7 +4892,7 @@ def fines_list_keyboard(
 
     for fine in fines:
         location = fine.get("pvz_name") or "Вне смены"
-        amount = int(fine.get("amount", 0))
+        amount = int(fine.get("amount", 0) or fine.get("fine_amount", 0))
         buttons.append([
             {
                 "type": "callback",
@@ -4050,6 +4920,43 @@ def fine_detail_keyboard(page: int) -> list[dict]:
     ]
     return make_inline_keyboard(buttons)
 
+def prizes_list_keyboard(
+    prizes: list[dict],
+    page: int,
+    total_pages: int
+) -> list[dict]:
+    buttons = []
+
+    for prize in prizes:
+        amount = int(prize.get("amount", 0))
+        season_title = prize.get("season", "Премия")
+        buttons.append([
+            {
+                "type": "callback",
+                "text": f"🏆 {season_title} • +{amount:,} ₽",
+                "payload": f"prize_detail:{prize['id']}:{page}"
+            }
+        ])
+
+    nav_row = []
+    if page > 0:
+        nav_row.append({"type": "callback", "text": "⬅️ Назад", "payload": f"prizes_page:{page - 1}"})
+    if page < total_pages - 1:
+        nav_row.append({"type": "callback", "text": "➡️ Далее", "payload": f"prizes_page:{page + 1}"})
+    
+    if nav_row:
+        buttons.append(nav_row)
+
+    buttons.append([{"type": "callback", "text": "⬅️ Главное меню", "payload": "back_to_start"}])
+
+    return make_inline_keyboard(buttons)
+
+def prize_detail_keyboard(page: int) -> list[dict]:
+    buttons = [
+        [{"type": "callback", "text": "⬅️ К списку премий", "payload": f"prizes_page:{page}"}]
+    ]
+    return make_inline_keyboard(buttons)
+
 def salary_period_keyboard() -> list[dict]:
     buttons = [
         [{"type": "callback", "text": "📅 Текущий период", "payload": "salary_period:current"}],
@@ -4069,8 +4976,8 @@ def request_location_keyboard() -> list[dict]:
 FILE: max_bot\max_utils.py
 ================================================================================
 
-# File: max_bot/max_utils.py
 import re
+import json
 import hmac
 import hashlib
 import aiohttp
@@ -4103,11 +5010,10 @@ STATUS_MAP = {
     "active": "Активна"
 }
 
-# === ГЛОБАЛЬНЫЙ ПУЛ СОЕДИНЕНИЙ С БЭКЕНДОМ ===
 _session = None
 
 def get_backend_session() -> aiohttp.ClientSession:
-    """Возвращает постоянную сессию для общения с локальным FastAPI бэкендом."""
+    """Возвращает постоянную сессию для общения с FastAPI бэкендом."""
     global _session
     if _session is None or _session.closed:
         _session = aiohttp.ClientSession()
@@ -4137,7 +5043,6 @@ def format_phone(phone_str: Optional[str]) -> str:
     if not digits:
         return phone_str
         
-    # Приводим к 10-значному формату без ведущей 7 или 8
     if len(digits) == 11 and digits.startswith(("7", "8")):
         digits = digits[1:]
     elif len(digits) > 11 and digits.startswith("7"):
@@ -4148,7 +5053,7 @@ def format_phone(phone_str: Optional[str]) -> str:
     return phone_str
 
 def pluralize_boxes(count: int) -> str:
-    """Возвращает правильное склонение слова 'коробка' на русском языке."""
+    """Склонение слова 'коробка'."""
     n = abs(count) % 100
     n1 = n % 10
     if 10 < n < 20:
@@ -4165,13 +5070,13 @@ def parse_shift_date(raw_value: Any) -> Optional[date]:
 
     value = str(raw_value).strip()
     formats = (
-        "%Y-%m-%d", "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%d", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M:%S.%f",
         "%Y-%m-%d %H:%M:%S", "%d.%m.%Y", "%d.%m.%Y %H:%M:%S",
     )
 
     for fmt in formats:
         try:
-            return datetime.strptime(value, fmt).date()
+            return datetime.strptime(value.split("Z")[0].split("+")[0], fmt).date()
         except ValueError:
             pass
     return None
@@ -4200,18 +5105,31 @@ def format_profile(user: dict) -> str:
     phone_formatted = format_phone(user.get('phone'))
     card_formatted = mask_card(user.get('card_number'))
 
+    has_active = user.get('has_active_shift', False)
+    status_str = "🟢 На смене" if has_active else "⚪ Вне смены"
+
+    main_shifts = user.get('main_shifts_count', 0)
+    add_shifts = user.get('additional_shifts_count', 0)
+    prizes_list = user.get('seasonal_prizes', [])
+    prizes_count = len(prizes_list) if isinstance(prizes_list, list) else 0
+
     return (
         "👤 <b>Профиль сотрудника</b>\n"
         "━━━━━━━━━━━━━━━━━━━\n"
         f"📎 <b>ID сотрудника:</b> <code>{safe_value(user.get('id'))}</code>\n"
         f"🔐 <b>Логин:</b> {safe_value(user.get('login'))}\n"
-        f"🎭 <b>Роль:</b> {role_ru}\n\n"
+        f"🎭 <b>Роль:</b> {role_ru}\n"
+        f"📌 <b>Текущий статус:</b> {status_str}\n\n"
         f"👨‍💼 <b>ФИО:</b> {safe_value(user.get('full_name'))}\n"
         f"🎂 <b>Дата рождения:</b> {safe_value(user.get('birth_date'))}\n"
         f"📞 <b>Телефон:</b> <code>{phone_formatted}</code>\n"
         f"🏠 <b>Адрес проживания:</b> {safe_value(user.get('address'))}\n\n"
         f"🌍 <b>Часовой пояс:</b> <code>{safe_value(user.get('timezone'), 'Europe/Moscow')}</code>\n\n"
-        "💳 <b>Реквизиты для выплат</b>\n"
+        "📊 <b>Статистика активности:</b>\n"
+        f"• Основных смен: {main_shifts}\n"
+        f"• Дополнительных смен: {add_shifts}\n"
+        f"• Наград / Премий: {prizes_count}\n\n"
+        "💳 <b>Реквизиты для выплат:</b>\n"
         f"🏦 <b>Банк:</b> {safe_value(user.get('bank_name'))}\n"
         f"💳 <b>Карта:</b> <code>{card_formatted}</code>\n"
         "━━━━━━━━━━━━━━━━━━━\n"
@@ -4261,41 +5179,6 @@ async def fetch_profile(max_id: str) -> Optional[dict]:
         logger.error(f"fetch_profile error: {exc}")
     return None
 
-async def fetch_profile_by_phone(phone: str) -> Optional[dict]:
-    headers = {"X-Bot-Key": BOT_INTERNAL_KEY} if BOT_INTERNAL_KEY else {}
-    session = get_backend_session()
-    try:
-        async with session.get(f"{BACKEND_URL}/auth/profile-by-phone/{phone}", headers=headers, timeout=5) as response:
-            if response.status == 200:
-                return await response.json()
-    except Exception as exc:
-        logger.error(f"fetch_profile_by_phone error: {exc}")
-    return None
-
-async def bind_max_id_by_phone(phone: str, max_id: str) -> Optional[dict]:
-    import json
-    headers = {"X-Bot-Key": BOT_INTERNAL_KEY} if BOT_INTERNAL_KEY else {}
-    payload = {"phone": phone, "telegram_id": max_id} if REUSE_TELEGRAM_ENDPOINTS else {"phone": phone, "max_id": max_id}
-    route = "telegram-bind-phone" if REUSE_TELEGRAM_ENDPOINTS else "max-bind-phone"
-    session = get_backend_session()
-    
-    logger.info(f"[BACKEND BIND REQUEST] Отправка POST на {BACKEND_URL}/auth/{route} с телом {payload}")
-    try:
-        async with session.post(f"{BACKEND_URL}/auth/{route}", json=payload, headers=headers, timeout=5) as response:
-            text_resp = await response.text()
-            logger.info(f"[BACKEND BIND RESPONSE] Status: {response.status}, Body: {text_resp}")
-            
-            if response.status == 200:
-                try:
-                    return json.loads(text_resp)
-                except Exception as json_err:
-                    logger.error(f"[BACKEND BIND] Ошибка парсинга JSON: {json_err}. Ответ: {text_resp}")
-            else:
-                logger.warning(f"[BACKEND BIND] Неожиданный статус ответа: {response.status}")
-    except Exception as exc:
-        logger.error(f"[BACKEND BIND] Исключение при отправке запроса к бэкенду: {exc}")
-    return None
-
 async def fetch_shifts(max_id: str) -> list:
     headers = {"X-Bot-Key": BOT_INTERNAL_KEY} if BOT_INTERNAL_KEY else {}
     prefix = "telegram" if REUSE_TELEGRAM_ENDPOINTS else "max"
@@ -4322,10 +5205,34 @@ async def fetch_fines(max_id: str) -> list:
         logger.error(f"fetch_fines error: {exc}")
     return []
 
+async def fetch_prizes(max_id: str) -> list:
+    profile = await fetch_profile(max_id)
+    if profile and isinstance(profile.get("seasonal_prizes"), list):
+        return profile.get("seasonal_prizes", [])
+    return []
+
+async def bind_max_id_by_phone(phone: str, max_id: str) -> Optional[dict]:
+    headers = {"X-Bot-Key": BOT_INTERNAL_KEY} if BOT_INTERNAL_KEY else {}
+    payload = {"phone": phone, "telegram_id": max_id} if REUSE_TELEGRAM_ENDPOINTS else {"phone": phone, "max_id": max_id}
+    route = "telegram-bind-phone" if REUSE_TELEGRAM_ENDPOINTS else "max-bind-phone"
+    session = get_backend_session()
+    
+    try:
+        async with session.post(f"{BACKEND_URL}/auth/{route}", json=payload, headers=headers, timeout=5) as response:
+            text_resp = await response.text()
+            if response.status == 200:
+                try:
+                    return json.loads(text_resp)
+                except Exception as json_err:
+                    logger.error(f"[BACKEND BIND] Ошибка парсинга JSON: {json_err}")
+    except Exception as exc:
+        logger.error(f"[BACKEND BIND] Исключение: {exc}")
+    return None
+
 def get_months_from_shifts(shifts: list[dict]) -> list[str]:
     months = set()
     for shift in shifts:
-        dt = parse_shift_date(shift.get("date"))
+        dt = parse_shift_date(shift.get("date") or shift.get("start_time"))
         if dt:
             months.add(month_key(dt))
     return sorted(months, reverse=True)
@@ -4333,13 +5240,13 @@ def get_months_from_shifts(shifts: list[dict]) -> list[str]:
 def filter_shifts_by_month(shifts: list[dict], month: str) -> list[dict]:
     result = []
     for shift in shifts:
-        dt = parse_shift_date(shift.get("date"))
+        dt = parse_shift_date(shift.get("date") or shift.get("start_time"))
         if dt and month_key(dt) == month:
             result.append(shift)
             
     result.sort(
         key=lambda item: (
-            parse_shift_date(item.get("date")) or date.min,
+            parse_shift_date(item.get("date") or item.get("start_time")) or date.min,
             safe_value(item.get("start")),
         ),
         reverse=True,
@@ -4362,7 +5269,6 @@ def format_shift_details(shift: dict) -> str:
     next_phone_raw = shift.get('next_staff_phone')
     next_phone_formatted = format_phone(next_phone_raw) if next_phone_raw else "—"
 
-    # Основной блок деталей смены
     text = (
         f"📅 <b>Детали смены: {safe_value(shift.get('date'))}</b>\n"
         "━━━━━━━━━━━━━━━━━━━\n"
@@ -4374,7 +5280,6 @@ def format_shift_details(shift: dict) -> str:
         f"💰 <b>Заработано:</b> {raw_income:,.2f} ₽\n"
     )
     
-    # Штрафы и Итоговая сумма выводятся условно при наличии штрафов
     if raw_fine > 0:
         total_payout = raw_income - raw_fine
         text += (
@@ -4382,7 +5287,6 @@ def format_shift_details(shift: dict) -> str:
             f"💵 <b>Итоговая сумма:</b> {total_payout:,.2f} ₽\n"
         )
         
-    # Дополнительная информация и сменщик
     text += (
         "\n📦 <b>Дополнительная информация</b>\n"
         f"• Принято с утра: {box_text}\n"
@@ -4396,7 +5300,7 @@ def format_shift_details(shift: dict) -> str:
     )
     return text
 
-def build_salary_sheet(shifts: list[dict], fines: list[dict], period_type: str) -> str:
+def build_salary_sheet(shifts: list[dict], fines: list[dict], prizes: list[dict], period_type: str) -> str:
     now = datetime.now()
 
     if period_type == "current":
@@ -4417,6 +5321,7 @@ def build_salary_sheet(shifts: list[dict], fines: list[dict], period_type: str) 
 
     total_income = 0.0
     total_fines = 0
+    total_prizes = 0
     total_hours = 0.0
     shifts_count = 0
 
@@ -4427,33 +5332,31 @@ def build_salary_sheet(shifts: list[dict], fines: list[dict], period_type: str) 
 
     for fine in fines:
         fine_date = parse_shift_date(fine.get("created_at") or fine.get("date"))
-        if not fine_date:
-            continue
-
+        if not fine_date: continue
         if start_d <= fine_date <= end_d:
             total_fines += int(fine.get("amount", 0) or fine.get("fine_amount", 0) or 0)
             s_id = fine.get("shift_id")
-            if s_id:
-                standalone_shift_ids.add(int(s_id))
+            if s_id: standalone_shift_ids.add(int(s_id))
+
+    for prize in prizes:
+        prize_date = parse_shift_date(prize.get("created_at") or prize.get("date"))
+        if not prize_date: continue
+        if start_d <= prize_date <= end_d:
+            total_prizes += int(prize.get("amount", 0) or prize.get("prize_amount", 0) or 0)
 
     for shift in shifts:
-        shift_date = parse_shift_date(shift.get("date"))
-        if not shift_date:
-            continue
-
+        shift_date = parse_shift_date(shift.get("date") or shift.get("start_time"))
+        if not shift_date: continue
         if start_d <= shift_date <= end_d:
             total_income += float(shift.get("income", 0.0) or 0.0)
             total_hours += float(shift.get("total_hours", 0.0) or 0.0)
             shifts_count += 1
             
             s_id = shift.get("id")
-            if s_id and int(s_id) in standalone_shift_ids:
-                continue
-            else:
+            if not (s_id and int(s_id) in standalone_shift_ids):
                 total_fines += int(shift.get("fine_amount", 0) or 0)
 
-    # Итоговый баланс может уходить в минус
-    payout = total_income - total_fines
+    payout = total_income + total_prizes - total_fines
 
     return (
         f"{title}\n"
@@ -4462,8 +5365,9 @@ def build_salary_sheet(shifts: list[dict], fines: list[dict], period_type: str) 
         f"📊 <b>Количество смен:</b> {shifts_count}\n"
         f"⏱ <b>Отработанные часы:</b> {round(total_hours, 2)} ч.\n\n"
         "💵 <b>Финансовые показатели:</b>\n"
-        f"• Начисления за смены: {total_income:,.2f} ₽\n"
-        f"• Выписанные штрафы: {total_fines:,} ₽\n"
+        f"• Начисления за смены: +{total_income:,.2f} ₽\n"
+        f"• Премии и поощрения: +{total_prizes:,} ₽\n"
+        f"• Выписанные штрафы: -{total_fines:,} ₽\n"
         "━━━━━━━━━━━━━━━━━━━\n"
         "✅ <b>К выплате (итого):</b>\n"
         f"👉 <b>{payout:,.2f} ₽</b>"

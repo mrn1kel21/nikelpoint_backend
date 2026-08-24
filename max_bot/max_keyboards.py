@@ -1,5 +1,5 @@
 from max_config import SITE_URL
-from max_utils import month_label
+from max_utils import month_label, format_rubles
 
 def make_inline_keyboard(buttons: list[list[dict]]) -> list[dict]:
     """Сборка нативной структуры inline_keyboard для MAX."""
@@ -81,10 +81,11 @@ def shifts_list_keyboard(
 
     for shift in shifts:
         date_short = ".".join(shift["date"].split(".")[:2]) if "date" in shift else "—"
+        income_str = format_rubles(shift.get('income', 0))
         buttons.append([
             {
                 "type": "callback",
-                "text": f"📅 {date_short} • {shift.get('pvz', 'ПВЗ')} • {int(shift.get('income', 0))} ₽",
+                "text": f"📅 {date_short} • {shift.get('pvz', 'ПВЗ')} • {income_str}",
                 "payload": f"shift_detail:{shift['id']}:{month}:{page}"
             }
         ])
@@ -111,11 +112,11 @@ def fines_list_keyboard(
 
     for fine in fines:
         location = fine.get("pvz_name") or "Вне смены"
-        amount = int(fine.get("amount", 0) or fine.get("fine_amount", 0))
+        amount_str = format_rubles(fine.get("amount", 0) or fine.get("fine_amount", 0))
         buttons.append([
             {
                 "type": "callback",
-                "text": f"💸 {location} • {amount:,} ₽",
+                "text": f"💸 {location} • {amount_str}",
                 "payload": f"fine_detail:{fine['id']}:{page}"
             }
         ])
@@ -147,12 +148,12 @@ def prizes_list_keyboard(
     buttons = []
 
     for prize in prizes:
-        amount = int(prize.get("amount", 0))
+        amount_str = format_rubles(prize.get("amount", 0))
         season_title = prize.get("season", "Премия")
         buttons.append([
             {
                 "type": "callback",
-                "text": f"🏆 {season_title} • +{amount:,} ₽",
+                "text": f"🏆 {season_title} • +{amount_str}",
                 "payload": f"prize_detail:{prize['id']}:{page}"
             }
         ])

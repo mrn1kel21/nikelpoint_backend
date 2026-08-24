@@ -1,15 +1,16 @@
 from aiogram import types
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from config import SITE_URL
-from utils import month_label
+from utils import month_label, format_rubles
 
 def main_menu_keyboard() -> types.InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
     builder.button(text="👤 Мой профиль", callback_data="my_profile")
     builder.button(text="📅 Мои смены", callback_data="my_shifts")
     builder.button(text="💸 Мои штрафы", callback_data="my_fines")
+    builder.button(text="🏆 Мои премии", callback_data="my_prizes")
     builder.button(text="💰 Расчётный лист", callback_data="salary_sheet")
-    builder.adjust(1)
+    builder.adjust(1, 1, 2, 1)
     return builder.as_markup()
 
 def site_keyboard() -> types.InlineKeyboardMarkup:
@@ -32,6 +33,7 @@ def back_keyboard(callback_data: str = "back_to_start") -> types.InlineKeyboardM
 def profile_keyboard() -> types.InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
     builder.button(text="🌐 Открыть сайт", url=SITE_URL)
+    builder.button(text="📍 Обновить пояс по GPS", callback_data="update_timezone_gps")
     builder.button(text="⬅️ Назад", callback_data="back_to_start")
     builder.adjust(1)
     return builder.as_markup()
@@ -46,10 +48,7 @@ def months_keyboard(months: list[str]) -> types.InlineKeyboardMarkup:
 
 def shift_detail_keyboard(month: str, page: int) -> types.InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
-    builder.button(
-        text="⬅️ К списку смен",
-        callback_data=f"shifts_page:{month}:{page}"
-    )
+    builder.button(text="⬅️ К списку смен", callback_data=f"shifts_page:{month}:{page}")
     return builder.as_markup()
 
 def shifts_list_keyboard(
@@ -61,9 +60,10 @@ def shifts_list_keyboard(
     builder = InlineKeyboardBuilder()
 
     for shift in shifts:
-        date_short = ".".join(shift["date"].split(".")[:2])
+        date_short = ".".join(shift["date"].split(".")[:2]) if "date" in shift else "—"
+        income_fmt = format_rubles(shift.get('income', 0))
         builder.button(
-            text=f"📅 {date_short} • {shift['pvz']} • {int(shift['income'])} ₽",
+            text=f"📅 {date_short} • {shift.get('pvz', 'ПВЗ')} • {income_fmt}",
             callback_data=f"shift_detail:{shift['id']}:{month}:{page}"
         )
     builder.adjust(1)
@@ -94,9 +94,9 @@ def fines_list_keyboard(
 
     for fine in fines:
         location = fine.get("pvz_name") or "Вне смены"
-        amount = int(fine.get("amount", 0))
+        amount_fmt = format_rubles(fine.get("amount", 0) or fine.get("fine_amount", 0))
         builder.button(
-            text=f"💸 {location} • {amount:,} ₽",
+            text=f"💸 {location} • {amount_fmt}",
             callback_data=f"fine_detail:{fine['id']}:{page}"
         )
     builder.adjust(1)
@@ -123,6 +123,44 @@ def fine_detail_keyboard(page: int) -> types.InlineKeyboardMarkup:
     builder.button(text="⬅️ К списку штрафов", callback_data=f"fines_page:{page}")
     return builder.as_markup()
 
+def prizes_list_keyboard(
+    prizes: list[dict],
+    page: int,
+    total_pages: int
+) -> types.InlineKeyboardMarkup:
+    builder = InlineKeyboardBuilder()
+
+    for prize in prizes:
+        amount_fmt = format_rubles(prize.get("amount", 0))
+        season_title = prize.get("season", "Премия")
+        builder.button(
+            text=f"🏆 {season_title} • +{amount_fmt}",
+            callback_data=f"prize_detail:{prize['id']}:{page}"
+        )
+    builder.adjust(1)
+
+    nav_builder = InlineKeyboardBuilder()
+    if page > 0:
+        nav_builder.button(text="⬅️ Назад", callback_data=f"prizes_page:{page - 1}")
+    if page < total_pages - 1:
+        nav_builder.button(text="➡️ Далее", callback_data=f"prizes_page:{page + 1}")
+    
+    if page > 0 or page < total_pages - 1:
+        nav_builder.adjust(2 if (page > 0 and page < total_pages - 1) else 1)
+        builder.attach(nav_builder)
+
+    bottom_builder = InlineKeyboardBuilder()
+    bottom_builder.button(text="⬅️ Главное меню", callback_data="back_to_start")
+    bottom_builder.adjust(1)
+    builder.attach(bottom_builder)
+
+    return builder.as_markup()
+
+def prize_detail_keyboard(page: int) -> types.InlineKeyboardMarkup:
+    builder = InlineKeyboardBuilder()
+    builder.button(text="⬅️ К списку премий", callback_data=f"prizes_page:{page}")
+    return builder.as_markup()
+
 def salary_period_keyboard() -> types.InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
     builder.button(text="📅 Текущий период", callback_data="salary_period:current")
@@ -131,17 +169,7 @@ def salary_period_keyboard() -> types.InlineKeyboardMarkup:
     builder.adjust(1)
     return builder.as_markup()
 
-def profile_keyboard() -> types.InlineKeyboardMarkup:
-    builder = InlineKeyboardBuilder()
-    builder.button(text="🌐 Открыть сайт", url=SITE_URL)
-    builder.button(text="📍 Обновить пояс по GPS", callback_data="update_timezone_gps")
-    builder.button(text="⬅️ Назад", callback_data="back_to_start")
-    builder.adjust(1)
-    return builder.as_markup()
-
 def request_location_keyboard() -> types.ReplyKeyboardMarkup:
-    # Одноразовая клавиатура с кнопкой отправки геопозиции
-    builder = InlineKeyboardBuilder() # Для reply используем ReplyKeyboardBuilder
     from aiogram.utils.keyboard import ReplyKeyboardBuilder
     r_builder = ReplyKeyboardBuilder()
     r_builder.button(text="🗺 Отправить мою геопозицию", request_location=True)

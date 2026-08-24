@@ -47,6 +47,15 @@ async def close_backend_session() -> None:
     if _session and not _session.closed:
         await _session.close()
 
+def format_rubles(val: Any) -> str:
+    """Форматирует число в финансовый вид рублей до сотых (например: 1 234,56 ₽)."""
+    try:
+        f_val = float(val or 0.0)
+        formatted = f"{f_val:,.2f}".replace(",", " ").replace(".", ",")
+        return f"{formatted} ₽"
+    except Exception:
+        return "0,00 ₽"
+
 def mask_card(card: Optional[str]) -> str:
     """Форматирует маску карты в вид 0000 **** **** 0000."""
     digits = re.sub(r"\D", "", card or "")
@@ -128,7 +137,7 @@ def format_profile(user: dict) -> str:
     card_formatted = mask_card(user.get('card_number'))
 
     has_active = user.get('has_active_shift', False)
-    status_str = "🟢 На смене" if has_active else "⚪ Вне смены"
+    status_str = "🟢 На смене" if has_active else "⚪ Не работает"
 
     main_shifts = user.get('main_shifts_count', 0)
     add_shifts = user.get('additional_shifts_count', 0)
@@ -299,14 +308,14 @@ def format_shift_details(shift: dict) -> str:
         f"⏱ <b>Всего часов:</b> {safe_value(shift.get('total_hours'), '0')} ч.\n"
         f"💼 <b>Должность:</b> {role_ru}\n"
         f"📌 <b>Статус:</b> {status_ru}\n\n"
-        f"💰 <b>Заработано:</b> {raw_income:,.2f} ₽\n"
+        f"💰 <b>Заработано:</b> {format_rubles(raw_income)}\n"
     )
     
     if raw_fine > 0:
         total_payout = raw_income - raw_fine
         text += (
-            f"💸 <b>Штрафы:</b> {raw_fine:,.2f} ₽\n"
-            f"💵 <b>Итоговая сумма:</b> {total_payout:,.2f} ₽\n"
+            f"💸 <b>Штрафы:</b> {format_rubles(raw_fine)}\n"
+            f"💵 <b>Итоговая сумма:</b> {format_rubles(total_payout)}\n"
         )
         
     text += (
@@ -342,8 +351,8 @@ def build_salary_sheet(shifts: list[dict], fines: list[dict], prizes: list[dict]
         title = "📋 <b>Предыдущий расчетный период</b>"
 
     total_income = 0.0
-    total_fines = 0
-    total_prizes = 0
+    total_fines = 0.0
+    total_prizes = 0.0
     total_hours = 0.0
     shifts_count = 0
 
@@ -356,7 +365,7 @@ def build_salary_sheet(shifts: list[dict], fines: list[dict], prizes: list[dict]
         fine_date = parse_shift_date(fine.get("created_at") or fine.get("date"))
         if not fine_date: continue
         if start_d <= fine_date <= end_d:
-            total_fines += int(fine.get("amount", 0) or fine.get("fine_amount", 0) or 0)
+            total_fines += float(fine.get("amount", 0) or fine.get("fine_amount", 0) or 0)
             s_id = fine.get("shift_id")
             if s_id: standalone_shift_ids.add(int(s_id))
 
@@ -364,7 +373,7 @@ def build_salary_sheet(shifts: list[dict], fines: list[dict], prizes: list[dict]
         prize_date = parse_shift_date(prize.get("created_at") or prize.get("date"))
         if not prize_date: continue
         if start_d <= prize_date <= end_d:
-            total_prizes += int(prize.get("amount", 0) or prize.get("prize_amount", 0) or 0)
+            total_prizes += float(prize.get("amount", 0) or prize.get("prize_amount", 0) or 0)
 
     for shift in shifts:
         shift_date = parse_shift_date(shift.get("date") or shift.get("start_time"))
@@ -376,7 +385,7 @@ def build_salary_sheet(shifts: list[dict], fines: list[dict], prizes: list[dict]
             
             s_id = shift.get("id")
             if not (s_id and int(s_id) in standalone_shift_ids):
-                total_fines += int(shift.get("fine_amount", 0) or 0)
+                total_fines += float(shift.get("fine_amount", 0) or 0)
 
     payout = total_income + total_prizes - total_fines
 
@@ -387,12 +396,12 @@ def build_salary_sheet(shifts: list[dict], fines: list[dict], prizes: list[dict]
         f"📊 <b>Количество смен:</b> {shifts_count}\n"
         f"⏱ <b>Отработанные часы:</b> {round(total_hours, 2)} ч.\n\n"
         "💵 <b>Финансовые показатели:</b>\n"
-        f"• Начисления за смены: +{total_income:,.2f} ₽\n"
-        f"• Премии и поощрения: +{total_prizes:,} ₽\n"
-        f"• Выписанные штрафы: -{total_fines:,} ₽\n"
+        f"• Начисления за смены: +{format_rubles(total_income)}\n"
+        f"• Премии и поощрения: +{format_rubles(total_prizes)}\n"
+        f"• Выписанные штрафы: -{format_rubles(total_fines)}\n"
         "━━━━━━━━━━━━━━━━━━━\n"
         "✅ <b>К выплате (итого):</b>\n"
-        f"👉 <b>{payout:,.2f} ₽</b>"
+        f"👉 <b>{format_rubles(payout)}</b>"
     )
 
 async def get_timezone_by_coords(lat: float, lon: float) -> Optional[str]:

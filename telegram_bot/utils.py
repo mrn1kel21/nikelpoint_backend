@@ -1,4 +1,3 @@
-# File: telegram_bot/utils.py
 import re
 import aiohttp
 from datetime import datetime, date, timedelta
@@ -30,8 +29,16 @@ STATUS_MAP = {
     "active": "Активна"
 }
 
+def format_rubles(val: Any) -> str:
+    """Форматирует число в финансовый вид рублей до сотых (например: 1 234,56 ₽)."""
+    try:
+        f_val = float(val or 0.0)
+        formatted = f"{f_val:,.2f}".replace(",", " ").replace(".", ",")
+        return f"{formatted} ₽"
+    except Exception:
+        return "0,00 ₽"
+
 def mask_card(card: Optional[str]) -> str:
-    """Форматирует маску карты в вид 0000 **** **** 0000."""
     digits = re.sub(r"\D", "", card or "")
     if len(digits) >= 16:
         return f"{digits[:4]} {digits[4:8]} {digits[8:12]} {digits[12:]}".replace(digits[4:12], "**** ****")
@@ -40,7 +47,6 @@ def mask_card(card: Optional[str]) -> str:
     return digits or "—"
 
 def format_phone(phone_str: Optional[str]) -> str:
-    """Форматирует телефонный номер к российскому стандарту +7 (XXX) XXX-XX-XX."""
     if not phone_str:
         return "—"
     
@@ -48,7 +54,6 @@ def format_phone(phone_str: Optional[str]) -> str:
     if not digits:
         return phone_str
         
-    # Приводим к 10-значному формату без ведущей 7 или 8
     if len(digits) == 11 and digits.startswith(("7", "8")):
         digits = digits[1:]
     elif len(digits) > 11 and digits.startswith("7"):
@@ -59,7 +64,6 @@ def format_phone(phone_str: Optional[str]) -> str:
     return phone_str
 
 def pluralize_boxes(count: int) -> str:
-    """Возвращает правильное склонение слова 'коробка' на русском языке."""
     n = abs(count) % 100
     n1 = n % 10
     if 10 < n < 20:
@@ -76,13 +80,13 @@ def parse_shift_date(raw_value: Any) -> Optional[date]:
 
     value = str(raw_value).strip()
     formats = (
-        "%Y-%m-%d", "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%d", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M:%S.%f",
         "%Y-%m-%d %H:%M:%S", "%d.%m.%Y", "%d.%m.%Y %H:%M:%S",
     )
 
     for fmt in formats:
         try:
-            return datetime.strptime(value, fmt).date()
+            return datetime.strptime(value.split("Z")[0].split("+")[0], fmt).date()
         except ValueError:
             pass
     return None
@@ -111,18 +115,31 @@ def format_profile(user: dict) -> str:
     phone_formatted = format_phone(user.get('phone'))
     card_formatted = mask_card(user.get('card_number'))
 
+    has_active = user.get('has_active_shift', False)
+    status_str = "🟢 На смене" if has_active else "⚪ Не работает"
+
+    main_shifts = user.get('main_shifts_count', 0)
+    add_shifts = user.get('additional_shifts_count', 0)
+    prizes_list = user.get('seasonal_prizes', [])
+    prizes_count = len(prizes_list) if isinstance(prizes_list, list) else 0
+
     return (
         "👤 <b>Профиль сотрудника</b>\n"
         "━━━━━━━━━━━━━━━━━━━\n"
         f"📎 <b>ID сотрудника:</b> <code>{safe_value(user.get('id'))}</code>\n"
         f"🔐 <b>Логин:</b> {safe_value(user.get('login'))}\n"
-        f"🎭 <b>Роль:</b> {role_ru}\n\n"
+        f"🎭 <b>Роль:</b> {role_ru}\n"
+        f"📌 <b>Текущий статус:</b> {status_str}\n\n"
         f"👨‍💼 <b>ФИО:</b> {safe_value(user.get('full_name'))}\n"
         f"🎂 <b>Дата рождения:</b> {safe_value(user.get('birth_date'))}\n"
         f"📞 <b>Телефон:</b> <code>{phone_formatted}</code>\n"
         f"🏠 <b>Адрес проживания:</b> {safe_value(user.get('address'))}\n\n"
         f"🌍 <b>Часовой пояс:</b> <code>{safe_value(user.get('timezone'), 'Europe/Moscow')}</code>\n\n"
-        "💳 <b>Реквизиты для выплат</b>\n"
+        "📊 <b>Статистика активности:</b>\n"
+        f"• Основных смен: {main_shifts}\n"
+        f"• Дополнительных смен: {add_shifts}\n"
+        f"• Наград / Премий: {prizes_count}\n\n"
+        "💳 <b>Реквизиты для выплат:</b>\n"
         f"🏦 <b>Банк:</b> {safe_value(user.get('bank_name'))}\n"
         f"💳 <b>Карта:</b> <code>{card_formatted}</code>\n"
         "━━━━━━━━━━━━━━━━━━━\n"
@@ -167,10 +184,16 @@ async def fetch_fines(telegram_id: str) -> list:
         logger.error(f"fetch_fines error: {exc}")
     return []
 
+async def fetch_prizes(telegram_id: str) -> list:
+    profile = await fetch_profile(telegram_id)
+    if profile and isinstance(profile.get("seasonal_prizes"), list):
+        return profile.get("seasonal_prizes", [])
+    return []
+
 def get_months_from_shifts(shifts: list[dict]) -> list[str]:
     months = set()
     for shift in shifts:
-        dt = parse_shift_date(shift.get("date"))
+        dt = parse_shift_date(shift.get("date") or shift.get("start_time"))
         if dt:
             months.add(month_key(dt))
     return sorted(months, reverse=True)
@@ -178,13 +201,13 @@ def get_months_from_shifts(shifts: list[dict]) -> list[str]:
 def filter_shifts_by_month(shifts: list[dict], month: str) -> list[dict]:
     result = []
     for shift in shifts:
-        dt = parse_shift_date(shift.get("date"))
+        dt = parse_shift_date(shift.get("date") or shift.get("start_time"))
         if dt and month_key(dt) == month:
             result.append(shift)
             
     result.sort(
         key=lambda item: (
-            parse_shift_date(item.get("date")) or date.min,
+            parse_shift_date(item.get("date") or item.get("start_time")) or date.min,
             safe_value(item.get("start")),
         ),
         reverse=True,
@@ -207,7 +230,6 @@ def format_shift_details(shift: dict) -> str:
     next_phone_raw = shift.get('next_staff_phone')
     next_phone_formatted = format_phone(next_phone_raw) if next_phone_raw else "—"
 
-    # Основной блок деталей смены
     text = (
         f"📅 <b>Детали смены: {safe_value(shift.get('date'))}</b>\n"
         "━━━━━━━━━━━━━━━━━━━\n"
@@ -216,18 +238,16 @@ def format_shift_details(shift: dict) -> str:
         f"⏱ <b>Всего часов:</b> {safe_value(shift.get('total_hours'), '0')} ч.\n"
         f"💼 <b>Должность:</b> {role_ru}\n"
         f"📌 <b>Статус:</b> {status_ru}\n\n"
-        f"💰 <b>Заработано:</b> {raw_income:,.2f} ₽\n"
+        f"💰 <b>Заработано:</b> {format_rubles(raw_income)}\n"
     )
     
-    # Штрафы и Итоговая сумма выводятся условно при наличии штрафов
     if raw_fine > 0:
         total_payout = raw_income - raw_fine
         text += (
-            f"💸 <b>Штрафы:</b> {raw_fine:,.2f} ₽\n"
-            f"💵 <b>Итоговая сумма:</b> {total_payout:,.2f} ₽\n"
+            f"💸 <b>Штрафы:</b> {format_rubles(raw_fine)}\n"
+            f"💵 <b>Итоговая сумма:</b> {format_rubles(total_payout)}\n"
         )
         
-    # Дополнительная информация и сменщик
     text += (
         "\n📦 <b>Дополнительная информация</b>\n"
         f"• Принято с утра: {box_text}\n"
@@ -241,7 +261,7 @@ def format_shift_details(shift: dict) -> str:
     )
     return text
 
-def build_salary_sheet(shifts: list[dict], fines: list[dict], period_type: str) -> str:
+def build_salary_sheet(shifts: list[dict], fines: list[dict], prizes: list[dict], period_type: str) -> str:
     now = datetime.now()
 
     if period_type == "current":
@@ -261,7 +281,8 @@ def build_salary_sheet(shifts: list[dict], fines: list[dict], period_type: str) 
         title = "📋 <b>Предыдущий расчетный период</b>"
 
     total_income = 0.0
-    total_fines = 0
+    total_fines = 0.0
+    total_prizes = 0.0
     total_hours = 0.0
     shifts_count = 0
 
@@ -272,33 +293,31 @@ def build_salary_sheet(shifts: list[dict], fines: list[dict], period_type: str) 
 
     for fine in fines:
         fine_date = parse_shift_date(fine.get("created_at") or fine.get("date"))
-        if not fine_date:
-            continue
-
+        if not fine_date: continue
         if start_d <= fine_date <= end_d:
-            total_fines += int(fine.get("amount", 0) or fine.get("fine_amount", 0) or 0)
+            total_fines += float(fine.get("amount", 0) or fine.get("fine_amount", 0) or 0)
             s_id = fine.get("shift_id")
-            if s_id:
-                standalone_shift_ids.add(int(s_id))
+            if s_id: standalone_shift_ids.add(int(s_id))
+
+    for prize in prizes:
+        prize_date = parse_shift_date(prize.get("created_at") or prize.get("date"))
+        if not prize_date: continue
+        if start_d <= prize_date <= end_d:
+            total_prizes += float(prize.get("amount", 0) or prize.get("prize_amount", 0) or 0)
 
     for shift in shifts:
-        shift_date = parse_shift_date(shift.get("date"))
-        if not shift_date:
-            continue
-
+        shift_date = parse_shift_date(shift.get("date") or shift.get("start_time"))
+        if not shift_date: continue
         if start_d <= shift_date <= end_d:
             total_income += float(shift.get("income", 0.0) or 0.0)
             total_hours += float(shift.get("total_hours", 0.0) or 0.0)
             shifts_count += 1
             
             s_id = shift.get("id")
-            if s_id and int(s_id) in standalone_shift_ids:
-                continue
-            else:
-                total_fines += int(shift.get("fine_amount", 0) or 0)
+            if not (s_id and int(s_id) in standalone_shift_ids):
+                total_fines += float(shift.get("fine_amount", 0) or 0)
 
-    # Итоговый баланс может уходить в минус
-    payout = total_income - total_fines
+    payout = total_income + total_prizes - total_fines
 
     return (
         f"{title}\n"
@@ -307,11 +326,12 @@ def build_salary_sheet(shifts: list[dict], fines: list[dict], period_type: str) 
         f"📊 <b>Количество смен:</b> {shifts_count}\n"
         f"⏱ <b>Отработанные часы:</b> {round(total_hours, 2)} ч.\n\n"
         "💵 <b>Финансовые показатели:</b>\n"
-        f"• Начисления за смены: {total_income:,.2f} ₽\n"
-        f"• Выписанные штрафы: {total_fines:,} ₽\n"
+        f"• Начисления за смены: +{format_rubles(total_income)}\n"
+        f"• Премии и поощрения: +{format_rubles(total_prizes)}\n"
+        f"• Выписанные штрафы: -{format_rubles(total_fines)}\n"
         "━━━━━━━━━━━━━━━━━━━\n"
         "✅ <b>К выплате (итого):</b>\n"
-        f"👉 <b>{payout:,.2f} ₽</b>"
+        f"👉 <b>{format_rubles(payout)}</b>"
     )
 
 async def get_timezone_by_coords(lat: float, lon: float) -> Optional[str]:

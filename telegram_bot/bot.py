@@ -7,14 +7,15 @@ from aiogram.exceptions import TelegramBadRequest
 
 from config import bot, dp, SHIFTS_PER_PAGE, BACKEND_URL, BOT_INTERNAL_KEY, logger
 from utils import (
-    fetch_profile, fetch_shifts, format_profile, safe_value,
-    get_months_from_shifts, filter_shifts_by_month, month_label, format_shift_details, build_salary_sheet, fetch_fines,
-    get_timezone_by_coords, update_profile_timezone 
+    fetch_profile, fetch_shifts, fetch_fines, fetch_prizes, format_profile, safe_value,
+    get_months_from_shifts, filter_shifts_by_month, month_label, format_shift_details,
+    build_salary_sheet, get_timezone_by_coords, update_profile_timezone, format_rubles
 )
 from keyboards import (
     main_menu_keyboard, site_keyboard, bind_keyboard, back_keyboard,
     profile_keyboard, months_keyboard, shift_detail_keyboard, shifts_list_keyboard,
-    salary_period_keyboard, fines_list_keyboard, fine_detail_keyboard, request_location_keyboard
+    salary_period_keyboard, fines_list_keyboard, fine_detail_keyboard,
+    prizes_list_keyboard, prize_detail_keyboard, request_location_keyboard
 )
 
 async def render_target(
@@ -141,6 +142,35 @@ async def show_fines_list(target: types.Message | types.CallbackQuery, page: int
         fines_list_keyboard(page_items, page, total_pages)
     )
 
+async def show_prizes_list(target: types.Message | types.CallbackQuery, page: int = 0) -> None:
+    telegram_id = str(target.from_user.id)
+    prizes = await fetch_prizes(telegram_id)
+
+    if not prizes:
+        text = "🏆 <b>Ваши премии и поощрения</b>\n\nУ вас пока нет зафиксированных наград или премий."
+        await render_target(target, text, back_keyboard())
+        return
+
+    PRIZES_PER_PAGE = 5
+    total_pages = ceil(len(prizes) / PRIZES_PER_PAGE)
+    page = max(0, min(page, total_pages - 1))
+
+    start = page * PRIZES_PER_PAGE
+    end = start + PRIZES_PER_PAGE
+    page_items = prizes[start:end]
+
+    text = (
+        "🏆 <b>Ваши премии и награды</b>\n"
+        "Выберите премию для отображения деталей начисления:\n\n"
+        f"📄 Страница {page + 1} из {total_pages}"
+    )
+
+    await render_target(
+        target,
+        text,
+        prizes_list_keyboard(page_items, page, total_pages)
+    )
+
 # === HANDLERS ===
 
 @dp.message(CommandStart())
@@ -168,6 +198,10 @@ async def shifts_command(message: types.Message):
 async def fines_command(message: types.Message):
     await show_fines_list(message, 0)
 
+@dp.message(Command("prizes"))
+async def prizes_command(message: types.Message):
+    await show_prizes_list(message, 0)
+
 @dp.callback_query(F.data == "my_profile")
 async def my_profile(callback: types.CallbackQuery):
     await show_profile(callback)
@@ -180,6 +214,10 @@ async def my_shifts(callback: types.CallbackQuery):
 async def my_fines(callback: types.CallbackQuery):
     await show_fines_list(callback, 0)
 
+@dp.callback_query(F.data == "my_prizes")
+async def my_prizes(callback: types.CallbackQuery):
+    await show_prizes_list(callback, 0)
+
 @dp.callback_query(F.data.startswith("fines_page:"))
 async def fines_page(callback: types.CallbackQuery):
     try:
@@ -188,6 +226,15 @@ async def fines_page(callback: types.CallbackQuery):
         await callback.answer("Ошибка перелистывания страниц", show_alert=True)
         return
     await show_fines_list(callback, page)
+
+@dp.callback_query(F.data.startswith("prizes_page:"))
+async def prizes_page(callback: types.CallbackQuery):
+    try:
+        page = int(callback.data.split(":")[1])
+    except ValueError:
+        await callback.answer("Ошибка перелистывания страниц", show_alert=True)
+        return
+    await show_prizes_list(callback, page)
 
 @dp.callback_query(F.data == "back_to_start")
 async def back_to_start(callback: types.CallbackQuery):
@@ -290,29 +337,28 @@ async def fine_detail_handler(callback: types.CallbackQuery):
 
     telegram_id = str(callback.from_user.id)
     fines = await fetch_fines(telegram_id)
-    fine = next((f for f in fines if f["id"] == fine_id), None)
+    fine = next((f for f in fines if str(f.get("id")) == str(fine_id)), None)
 
     if not fine:
         await callback.answer("Штраф не найден в системе", show_alert=True)
         return
 
-    location = fine.get("pvz_name") or "Вне смены"
-    amount = int(fine.get("amount", 0))
+    amount = float(fine.get("amount", 0) or fine.get("fine_amount", 0))
 
     text = (
         f"💸 <b>Штраф #{fine['id']}</b>\n"
         "━━━━━━━━━━━━━━━━━━━━━━━━\n"
-        f"💰 <b>Сумма удержания:</b> {amount:,} ₽\n"
-        f"📅 <b>Дата начисления:</b> {fine['created_at']}\n"
-        f"📝 <b>Причина:</b> <i>{fine['reason']}</i>\n"
+        f"💰 <b>Сумма удержания:</b> {format_rubles(amount)}\n"
+        f"📅 <b>Дата начисления:</b> {fine.get('created_at') or fine.get('date', '—')}\n"
+        f"📝 <b>Причина:</b> <i>{fine.get('reason') or fine.get('fine_reason', '—')}</i>\n"
         "━━━━━━━━━━━━━━━━━━━━━━━━\n"
         "📌 <b>Детализация привязки:</b>\n"
     )
     if fine.get("shift_id"):
         text += (
             f"• Тип: Смена на ПВЗ\n"
-            f"• Пункт: {fine['pvz_name']}\n"
-            f"• Смена от: {fine['shift_date']}\n"
+            f"• Пункт: {fine.get('pvz_name', 'ПВЗ')}\n"
+            f"• Смена от: {fine.get('shift_date', '—')}\n"
         )
     else:
         text += "• Тип: Начислено вне рабочей смены\n"
@@ -320,6 +366,40 @@ async def fine_detail_handler(callback: types.CallbackQuery):
     text += "━━━━━━━━━━━━━━━━━━━━━━━━"
 
     await render_target(callback, text, fine_detail_keyboard(page))
+
+@dp.callback_query(F.data.startswith("prize_detail:"))
+async def prize_detail_handler(callback: types.CallbackQuery):
+    try:
+        _, prize_id_str, page_str = callback.data.split(":")
+        prize_id = int(prize_id_str)
+        page = int(page_str)
+    except Exception:
+        await callback.answer("Ошибка параметров детализации", show_alert=True)
+        return
+
+    telegram_id = str(callback.from_user.id)
+    prizes = await fetch_prizes(telegram_id)
+    prize = next((p for p in prizes if str(p.get("id")) == str(prize_id)), None)
+
+    if not prize:
+        await callback.answer("Премия не найдена в системе", show_alert=True)
+        return
+
+    amount = float(prize.get("amount", 0))
+    rank = prize.get("rank", 0)
+    rank_str = f" (#{rank} место)" if rank > 0 else ""
+
+    text = (
+        f"🏆 <b>Премия #{prize['id']}</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"🎉 <b>Категория:</b> {prize.get('season', 'Премия')}{rank_str}\n"
+        f"💰 <b>Размер премии:</b> +{format_rubles(amount)}\n"
+        f"📅 <b>Дата выплат:</b> {prize.get('created_at') or prize.get('date', '—')}\n"
+        f"📝 <b>Повод / Поздравление:</b>\n<i>{prize.get('congratulations') or prize.get('reason', '—')}</i>\n"
+        "━━━━━━━━━━━━━━━━━━━━━━━━"
+    )
+
+    await render_target(callback, text, prize_detail_keyboard(page))
 
 @dp.callback_query(F.data == "salary_sheet")
 async def salary_sheet_menu(callback: types.CallbackQuery):
@@ -336,16 +416,17 @@ async def salary_period(callback: types.CallbackQuery):
 
     shifts = await fetch_shifts(telegram_id)
     fines = await fetch_fines(telegram_id)
+    prizes = await fetch_prizes(telegram_id)
 
-    if not shifts:
+    if not shifts and not prizes:
         await render_target(
             callback,
-            "❌ <b>Данные не найдены</b>\n\nЗа выбранный период рабочие смены в системе отсутствуют.",
+            "❌ <b>Данные не найдены</b>\n\nЗа выбранный период рабочие смены и начисления отсутствуют.",
             back_keyboard("salary_sheet")
         )
         return
 
-    text = build_salary_sheet(shifts, fines, period_type)
+    text = build_salary_sheet(shifts, fines, prizes, period_type)
     await render_target(callback, text, back_keyboard("salary_sheet"))
 
 @dp.callback_query(F.data == "update_timezone_gps")
@@ -376,7 +457,6 @@ async def handle_user_location(message: types.Message):
         )
         return
 
-    # Записываем определенную таймзону в БД профиля
     success = await update_profile_timezone(str(message.from_user.id), detected_tz)
     
     if success:
