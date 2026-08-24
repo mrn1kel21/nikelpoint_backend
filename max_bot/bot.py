@@ -1,4 +1,3 @@
-# File: max_bot/bot.py
 import asyncio
 import aiohttp
 import os
@@ -11,12 +10,10 @@ from certs_loader import init_russian_certs
 
 init_russian_certs()
 
-# === ГЛОБАЛЬНЫЙ КЭШ SSL И ПОСТОЯННОЙ СЕССИИ (KEEP-ALIVE) ===
 _ssl_context_cache = None
 _shared_session = None
 
 def get_ssl_context():
-    """Возвращает кэшированный SSL-контекст (считывает диск только один раз)."""
     global _ssl_context_cache
     if _ssl_context_cache is None:
         combined_pem = "/tmp/combined_ca_certs.pem"
@@ -27,7 +24,6 @@ def get_ssl_context():
     return _ssl_context_cache
 
 def get_session() -> aiohttp.ClientSession:
-    """Возвращает постоянную сессию (Keep-Alive) для мгновенной отправки сообщений."""
     global _shared_session
     if _shared_session is None or _shared_session.closed:
         connector = aiohttp.TCPConnector(ssl=get_ssl_context())
@@ -35,7 +31,6 @@ def get_session() -> aiohttp.ClientSession:
     return _shared_session
 
 async def close_session() -> None:
-    """Закрытие сессий при остановке приложения (для чистоты ресурсов)."""
     global _shared_session
     if _shared_session and not _shared_session.closed:
         await _shared_session.close()
@@ -45,25 +40,26 @@ async def close_session() -> None:
     except Exception:
         pass
 
-# ==========================================================
-
-from max_config import MAX_TOKEN, BACKEND_URL, BOT_INTERNAL_KEY, logger, SHIFTS_PER_PAGE, MAX_API_URL, REUSE_TELEGRAM_ENDPOINTS
+from max_config import (
+    MAX_TOKEN, BACKEND_URL, BOT_INTERNAL_KEY, logger, SHIFTS_PER_PAGE,
+    FINES_PER_PAGE, PRIZES_PER_PAGE, MAX_API_URL, REUSE_TELEGRAM_ENDPOINTS
+)
 from max_utils import (
-    fetch_profile, fetch_shifts, fetch_fines, format_profile, safe_value,
+    fetch_profile, fetch_shifts, fetch_fines, fetch_prizes, format_profile, safe_value,
     get_months_from_shifts, filter_shifts_by_month, month_label, format_shift_details,
     build_salary_sheet, get_timezone_by_coords, update_profile_timezone,
-    verify_contact_hash, extract_phone_from_vcf, fetch_profile_by_phone, bind_max_id_by_phone,
+    verify_contact_hash, extract_phone_from_vcf, bind_max_id_by_phone,
     get_backend_session
 )
 from max_keyboards import (
     main_menu_keyboard, site_keyboard, bind_keyboard, back_keyboard,
     profile_keyboard, months_keyboard, shift_detail_keyboard, shifts_list_keyboard,
-    salary_period_keyboard, fines_list_keyboard, fine_detail_keyboard, request_auth_keyboard,
+    salary_period_keyboard, fines_list_keyboard, fine_detail_keyboard,
+    prizes_list_keyboard, prize_detail_keyboard, request_auth_keyboard,
     request_location_keyboard
 )
 
 async def send_message_async(user_id: int, text: str, attachments: list = None) -> dict:
-    """Асинхронная отправка НОВОГО сообщения через постоянную сессию."""
     url = f"{MAX_API_URL}/messages"
     params = {"user_id": user_id}
     headers = {
@@ -89,10 +85,6 @@ async def send_message_async(user_id: int, text: str, attachments: list = None) 
         return {}
 
 async def send_or_edit_message_async(user_id: int, text: str, attachments: list = None, mid: str = None) -> dict:
-    """
-    Универсальная функция: редактирует существующее сообщение через постоянную сессию (если передан mid),
-    иначе отправляет новое сообщение.
-    """
     if not mid:
         return await send_message_async(user_id, text, attachments)
 
@@ -126,7 +118,6 @@ async def send_or_edit_message_async(user_id: int, text: str, attachments: list 
         return await send_message_async(user_id, text, attachments)
 
 async def get_updates_async() -> dict:
-    """Асинхронный опрос обновлений (Long Polling)."""
     url = f"{MAX_API_URL}/updates"
     headers = {
         "Authorization": MAX_TOKEN,
@@ -220,7 +211,6 @@ async def show_fines_list(user_id: int, page: int = 0, mid: str = None) -> None:
         await send_or_edit_message_async(user_id, text, back_keyboard(), mid)
         return
 
-    FINES_PER_PAGE = 5
     total_pages = ceil(len(fines) / FINES_PER_PAGE)
     page = max(0, min(page, total_pages - 1))
 
@@ -238,6 +228,34 @@ async def show_fines_list(user_id: int, page: int = 0, mid: str = None) -> None:
         user_id,
         text,
         fines_list_keyboard(page_items, page, total_pages),
+        mid
+    )
+
+async def show_prizes_list(user_id: int, page: int = 0, mid: str = None) -> None:
+    prizes = await fetch_prizes(str(user_id))
+
+    if not prizes:
+        text = "🏆 <b>Ваши премии и поощрения</b>\n\nУ вас пока нет зафиксированных наград или премий."
+        await send_or_edit_message_async(user_id, text, back_keyboard(), mid)
+        return
+
+    total_pages = ceil(len(prizes) / PRIZES_PER_PAGE)
+    page = max(0, min(page, total_pages - 1))
+
+    start = page * PRIZES_PER_PAGE
+    end = start + PRIZES_PER_PAGE
+    page_items = prizes[start:end]
+
+    text = (
+        "🏆 <b>Ваши премии и награды</b>\n"
+        "Выберите премию для отображения деталей начисления:\n\n"
+        f"📄 Страница {page + 1} из {total_pages}"
+    )
+
+    await send_or_edit_message_async(
+        user_id,
+        text,
+        prizes_list_keyboard(page_items, page, total_pages),
         mid
     )
 
@@ -259,27 +277,51 @@ async def show_fine_detail(user_id: int, fine_id: int, page: int, mid: str = Non
         await send_or_edit_message_async(user_id, "❌ Штраф не найден в системе.", None, mid)
         return
 
-    amount = int(fine.get("amount", 0))
+    amount = int(fine.get("amount", 0) or fine.get("fine_amount", 0))
     text = (
         f"💸 <b>Штраф #{fine['id']}</b>\n"
         "━━━━━━━━━━━━━━━━━━━\n"
         f"💰 <b>Сумма удержания:</b> {amount:,} ₽\n"
-        f"📅 <b>Дата начисления:</b> {fine['created_at']}\n"
-        f"📝 <b>Причина:</b> <i>{fine['reason']}</i>\n"
+        f"📅 <b>Дата начисления:</b> {fine.get('created_at') or fine.get('date', '—')}\n"
+        f"📝 <b>Причина:</b> <i>{fine.get('reason') or fine.get('fine_reason', '—')}</i>\n"
         "━━━━━━━━━━━━━━━━━━━\n"
         "📌 <b>Детализация привязки:</b>\n"
     )
     if fine.get("shift_id"):
         text += (
             f"• Тип: Смена на ПВЗ\n"
-            f"• Пункт: {fine['pvz_name']}\n"
-            f"• Смена от: {fine['shift_date']}\n"
+            f"• Пункт: {fine.get('pvz_name', 'ПВЗ')}\n"
+            f"• Смена от: {fine.get('shift_date', '—')}\n"
         )
     else:
         text += "• Тип: Начислено вне рабочей смены\n"
     text += "━━━━━━━━━━━━━━━━━━━"
 
     await send_or_edit_message_async(user_id, text, fine_detail_keyboard(page), mid)
+
+async def show_prize_detail(user_id: int, prize_id: int, page: int, mid: str = None) -> None:
+    prizes = await fetch_prizes(str(user_id))
+    prize = next((p for p in prizes if p["id"] == prize_id), None)
+
+    if not prize:
+        await send_or_edit_message_async(user_id, "❌ Премия не найдена в системе.", None, mid)
+        return
+
+    amount = int(prize.get("amount", 0))
+    rank = prize.get("rank", 0)
+    rank_str = f" (#{rank} место)" if rank > 0 else ""
+    
+    text = (
+        f"🏆 <b>Премия #{prize['id']}</b>\n"
+        "━━━━━━━━━━━━━━━━━━━\n"
+        f"🎉 <b>Категория:</b> {prize.get('season', 'Премия')}{rank_str}\n"
+        f"💰 <b>Размер премии:</b> +{amount:,} ₽\n"
+        f"📅 <b>Дата выплат:</b> {prize.get('created_at') or prize.get('date', '—')}\n"
+        f"📝 <b>Повод / Поздравление:</b>\n<i>{prize.get('congratulations') or prize.get('reason', '—')}</i>\n"
+        "━━━━━━━━━━━━━━━━━━━"
+    )
+
+    await send_or_edit_message_async(user_id, text, prize_detail_keyboard(page), mid)
 
 async def show_salary_sheet_menu(user_id: int, mid: str = None) -> None:
     await send_or_edit_message_async(
@@ -292,29 +334,26 @@ async def show_salary_sheet_menu(user_id: int, mid: str = None) -> None:
 async def handle_salary_sheet(user_id: int, period_type: str, mid: str = None) -> None:
     shifts = await fetch_shifts(str(user_id))
     fines = await fetch_fines(str(user_id))
+    prizes = await fetch_prizes(str(user_id))
 
-    if not shifts:
+    if not shifts and not prizes:
         await send_or_edit_message_async(
             user_id,
-            "❌ <b>Данные не найдены</b>\n\nЗа выбранный период рабочие смены в системе отсутствуют.",
+            "❌ <b>Данные не найдены</b>\n\nЗа выбранный период рабочие смены и начисления отсутствуют.",
             back_keyboard("salary_sheet"),
             mid
         )
         return
 
-    text = build_salary_sheet(shifts, fines, period_type)
+    text = build_salary_sheet(shifts, fines, prizes, period_type)
     await send_or_edit_message_async(user_id, text, back_keyboard("salary_sheet"), mid)
 
 async def process_binding(user_id: int, token: str, mid: str = None) -> None:
     headers = {"X-Bot-Key": BOT_INTERNAL_KEY} if BOT_INTERNAL_KEY else {}
     timeout = aiohttp.ClientTimeout(total=12)
 
-    if REUSE_TELEGRAM_ENDPOINTS:
-        route = "telegram-bind"
-        payload = {"token": token, "telegram_id": str(user_id)}
-    else:
-        route = "max-bind"
-        payload = {"token": token, "max_id": str(user_id)}
+    route = "telegram-bind" if REUSE_TELEGRAM_ENDPOINTS else "max-bind"
+    payload = {"token": token, "telegram_id" if REUSE_TELEGRAM_ENDPOINTS else "max_id": str(user_id)}
 
     try:
         session = get_session()
@@ -335,7 +374,7 @@ async def process_binding(user_id: int, token: str, mid: str = None) -> None:
                 error_data = await response.json()
                 error_detail = safe_value(error_data.get("detail"), "Неизвестная ошибка")
             except Exception:
-                error_detail = f"Неизвестная ошибка на сервере (код {response.status})"
+                error_detail = f"Ошибка на сервере (код {response.status})"
 
             await send_or_edit_message_async(
                 user_id,
@@ -348,22 +387,17 @@ async def process_binding(user_id: int, token: str, mid: str = None) -> None:
         await send_or_edit_message_async(user_id, "❌ <b>Не удалось связаться с удаленным сервером.</b>", back_keyboard(), mid)
 
 async def process_bot_started(update: dict) -> None:
-    """Обработка события первого запуска бота или перехода по диплинку."""
     user_id = update.get("user_id") or update.get("user", {}).get("user_id") or update.get("chat_id")
     payload = update.get("payload")
 
-    if not user_id:
-        return
+    if not user_id: return
 
     if payload:
         token = str(payload).strip()
-        
-        # Если перешли с формы входа/регистрации на сайте
         if token.startswith("login_"):
             session_token = token.replace("login_", "")
             session = get_backend_session()
             try:
-                # Связываем сессию на сайте с max_id пользователя
                 await session.post(
                     f"{BACKEND_URL}/auth/max-login-associate",
                     json={"token": session_token, "max_id": str(user_id)},
@@ -380,7 +414,6 @@ async def process_bot_started(update: dict) -> None:
             )
             return
 
-        # Иначе — обычная привязка по токену confirm_bind
         await send_message_async(
             user_id,
             "Вы перешли по защищенной ссылке авторизации с сайта.\n\n"
@@ -390,23 +423,18 @@ async def process_bot_started(update: dict) -> None:
     else:
         await show_start_screen(user_id)
 
-# === ОБРАБОТЧИКИ СОБЫТИЙ ===
-
 async def process_message(message: dict) -> None:
     sender = message.get("sender", {})
-    if sender.get("is_bot"):
-        return
+    if sender.get("is_bot"): return
 
     user_id = sender.get("user_id")
-    if not user_id:
-        return
+    if not user_id: return
 
     attachments = message.get("attachments", []) or message.get("body", {}).get("attachments", []) or []
     for attach in attachments:
         if attach.get("type") == "location":
             payload = attach.get("payload", {})
-            lat = payload.get("latitude")
-            lon = payload.get("longitude")
+            lat, lon = payload.get("latitude"), payload.get("longitude")
             if lat is None or lon is None:
                 await send_message_async(user_id, "❌ Не удалось считать GPS координаты.")
                 return
@@ -432,8 +460,7 @@ async def process_message(message: dict) -> None:
 
         elif attach.get("type") == "contact":
             payload = attach.get("payload", {})
-            vcf_info = payload.get("vcf_info")
-            received_hash = payload.get("hash")
+            vcf_info, received_hash = payload.get("vcf_info"), payload.get("hash")
 
             if not vcf_info or not received_hash:
                 await send_message_async(user_id, "❌ Передан некорректный формат контакта.")
@@ -448,27 +475,11 @@ async def process_message(message: dict) -> None:
                 await send_message_async(user_id, "❌ Не удалось распознать номер телефона.")
                 return
 
-            # Отправляем быстрое промежуточное сообщение в чат
             await send_message_async(user_id, "🔄 <i>Проверяю данные и отправляю номер телефона на сайт...</i>")
-
-            # Логируем отправку запроса
-            logger.info(f"[BOT CONTACT] Отправка контакта на бэкенд. Телефон: {phone}, User ID: {user_id}")
-            
             res_data = await bind_max_id_by_phone(phone, str(user_id))
-            
-            # Логируем полученный ответ
-            logger.info(f"[BOT CONTACT] Результат от бэкенда: {res_data}")
 
             if res_data:
-                # Если утилита вернула True (старый код utils), логируем это предупреждение
-                if isinstance(res_data, bool):
-                    logger.warning("[BOT CONTACT] ВНИМАНИЕ: max_utils.py всё ещё возвращает bool, а не dict!")
-                    await send_message_async(user_id, "❌ Ошибка: утилиты бота не обновились на сервере.")
-                    return
-
                 status = res_data.get("status")
-                logger.info(f"[BOT CONTACT] Обработка статуса сессии: {status}")
-                
                 if status == "ok":
                     name = res_data.get("full_name", "Сотрудник")
                     session_active = res_data.get("session_active", False)
@@ -491,7 +502,6 @@ async def process_message(message: dict) -> None:
                             login_keyboard
                         )
                     else:
-                        # Обычная привязка по кнопке из бота (просто /start без активного сеанса на сайте)
                         await send_message_async(
                             user_id,
                             f"🎉 <b>Успешно!</b>\n\n"
@@ -517,10 +527,8 @@ async def process_message(message: dict) -> None:
                         reg_keyboard
                     )
                 else:
-                    logger.warning(f"[BOT CONTACT] Получен неизвестный статус: {status}")
-                    await send_message_async(user_id, f"❌ Неизвестный ответ бэкенда (статус: {status}).")
+                    await send_message_async(user_id, f"❌ Неизвестный ответ бэкенда.")
             else:
-                logger.error("[BOT CONTACT] Запрос к бэкенду вернул пустой ответ (None).")
                 await send_message_async(user_id, "❌ Не удалось связать аккаунт на сервере.")
             return
 
@@ -530,7 +538,6 @@ async def process_message(message: dict) -> None:
     if parts and parts[0].lower() in ["/start", "старт"]:
         if len(parts) >= 2:
             token = parts[1].strip()
-            
             if token.startswith("login_"):
                 session_token = token.replace("login_", "")
                 session = get_backend_session()
@@ -561,24 +568,22 @@ async def process_message(message: dict) -> None:
         await show_start_screen(user_id)
         return
 
-    elif text.lower() == "/profile":
+    elif text.lower() in ["/profile", "профиль"]:
         await show_profile(user_id)
 
-    elif text.lower() == "/shifts":
+    elif text.lower() in ["/shifts", "смены"]:
         await show_months_menu(user_id)
 
-    elif text.lower() == "/fines":
+    elif text.lower() in ["/fines", "штрафы"]:
         await show_fines_list(user_id, 0)
+
+    elif text.lower() in ["/prizes", "премии", "награды"]:
+        await show_prizes_list(user_id, 0)
 
 async def process_callback(callback: dict, mid: str = None) -> None:
     payload = callback.get("payload", "")
-    user_id = (
-        callback.get("user", {}).get("user_id") 
-        or callback.get("user_id") 
-        or callback.get("chat_id")
-    )
-    if not user_id or not payload:
-        return
+    user_id = callback.get("user", {}).get("user_id") or callback.get("user_id") or callback.get("chat_id")
+    if not user_id or not payload: return
 
     if payload == "my_profile":
         await show_profile(user_id, mid)
@@ -586,6 +591,8 @@ async def process_callback(callback: dict, mid: str = None) -> None:
         await show_months_menu(user_id, mid)
     elif payload == "my_fines":
         await show_fines_list(user_id, 0, mid)
+    elif payload == "my_prizes":
+        await show_prizes_list(user_id, 0, mid)
     elif payload == "salary_sheet":
         await show_salary_sheet_menu(user_id, mid)
     elif payload == "back_to_start":
@@ -598,34 +605,34 @@ async def process_callback(callback: dict, mid: str = None) -> None:
     elif payload.startswith("shifts_page:"):
         try:
             _, month, page_str = payload.split(":")
-            page = int(page_str)
-        except ValueError:
-            return
-        await show_month_shifts(user_id, month, page, mid)
+            await show_month_shifts(user_id, month, int(page_str), mid)
+        except ValueError: pass
     elif payload.startswith("fines_page:"):
         try:
-            page = int(payload.split(":")[1])
-        except ValueError:
-            return
-        await show_fines_list(user_id, page, mid)
+            await show_fines_list(user_id, int(payload.split(":")[1]), mid)
+        except ValueError: pass
+    elif payload.startswith("prizes_page:"):
+        try:
+            await show_prizes_list(user_id, int(payload.split(":")[1]), mid)
+        except ValueError: pass
     elif payload.startswith("confirm_bind:"):
         token = payload.split(":", 1)[1]
         await process_binding(user_id, token, mid)
     elif payload.startswith("shift_detail:"):
         try:
             _, shift_id, month, page = payload.split(":")
-            page = int(page)
-        except ValueError:
-            return
-        await show_shift_detail(user_id, shift_id, month, page, mid)
+            await show_shift_detail(user_id, shift_id, month, int(page), mid)
+        except ValueError: pass
     elif payload.startswith("fine_detail:"):
         try:
             _, fine_id_str, page_str = payload.split(":")
-            fine_id = int(fine_id_str)
-            page = int(page_str)
-        except ValueError:
-            return
-        await show_fine_detail(user_id, fine_id, page, mid)
+            await show_fine_detail(user_id, int(fine_id_str), int(page_str), mid)
+        except ValueError: pass
+    elif payload.startswith("prize_detail:"):
+        try:
+            _, prize_id_str, page_str = payload.split(":")
+            await show_prize_detail(user_id, int(prize_id_str), int(page_str), mid)
+        except ValueError: pass
     elif payload.startswith("salary_period:"):
         period_type = payload.split(":")[1]
         await handle_salary_sheet(user_id, period_type, mid)
@@ -640,8 +647,6 @@ async def run_loop() -> None:
             if updates:
                 for update in updates:
                     update_type = update.get("update_type")
-                    logger.info(f"[RAW UPDATE] Получено событие типа: {update_type}")
-
                     if update_type == "bot_started":
                         await process_bot_started(update)
                     elif "callback" in update or update_type in ("callback", "callback_query", "message_callback"):

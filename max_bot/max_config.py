@@ -1,4 +1,3 @@
-# File: max_bot/max_config.py
 import os
 import logging
 from dotenv import load_dotenv
@@ -12,16 +11,16 @@ logging.basicConfig(
 )
 logger = logging.getLogger("max_bot")
 
-MAX_TOKEN = os.getenv("MAX_TOKEN", "")
-# По умолчанию используем локальный сетевой адрес контейнера для мгновенной связи с базой данных
+MAX_TOKEN = os.getenv("MAX_BOT_TOKEN") or os.getenv("MAX_TOKEN", "f9LHodD0cOJvm09n1-yZArz9WOQ9ifORT8eDA-ufZlGas2tKq0PKnv_gI2JG51eq6IJjP155Hm9x756IlRom")
 BACKEND_URL = os.getenv("BACKEND_URL", "https://nikelpoint-backend.onrender.com").rstrip("/")
 BOT_INTERNAL_KEY = os.getenv("INTERNAL_BOT_KEY", "")
-SITE_URL = os.getenv("SITE_URL", "http://127.0.0.1:5173")
+SITE_URL = os.getenv("SITE_URL", "https://nikelpoint-frontend.vercel.app")
 
 SHIFTS_PER_PAGE = 5
+FINES_PER_PAGE = 5
+PRIZES_PER_PAGE = 5
 MAX_API_URL = "https://platform-api2.max.ru"
 
-# По умолчанию False, чтобы Телеграм и MAX-аккаунты не затирали друг друга в UNIQUE-полях БД
 REUSE_TELEGRAM_ENDPOINTS = os.getenv("REUSE_TELEGRAM_ENDPOINTS", "False").lower() in ("true", "1", "yes")
 
 if not MAX_TOKEN:

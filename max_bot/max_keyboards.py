@@ -16,7 +16,10 @@ def main_menu_keyboard() -> list[dict]:
     buttons = [
         [{"type": "callback", "text": "👤 Мой профиль", "payload": "my_profile"}],
         [{"type": "callback", "text": "📅 Мои смены", "payload": "my_shifts"}],
-        [{"type": "callback", "text": "💸 Мои штрафы", "payload": "my_fines"}],
+        [
+            {"type": "callback", "text": "💸 Мои штрафы", "payload": "my_fines"},
+            {"type": "callback", "text": "🏆 Мои премии", "payload": "my_prizes"}
+        ],
         [{"type": "callback", "text": "💰 Расчётный лист", "payload": "salary_sheet"}]
     ]
     return make_inline_keyboard(buttons)
@@ -41,7 +44,6 @@ def back_keyboard(callback_data: str = "back_to_start") -> list[dict]:
     return make_inline_keyboard(buttons)
 
 def profile_keyboard() -> list[dict]:
-    # MAX позволяет вызывать определение геопозиции непосредственно через inline-кнопку
     buttons = [
         [{"type": "link", "text": "🌐 Открыть сайт", "url": SITE_URL}],
         [{"type": "request_geo_location", "text": "📍 Обновить пояс по GPS"}],
@@ -50,7 +52,6 @@ def profile_keyboard() -> list[dict]:
     return make_inline_keyboard(buttons)
 
 def request_auth_keyboard() -> list[dict]:
-    # Интеграция кнопки запроса подтвержденного контакта для моментального входа
     buttons = [
         [{"type": "request_contact", "text": "📱 Войти по номеру телефона"}],
         [{"type": "link", "text": "🌐 Перейти на сайт", "url": SITE_URL}]
@@ -79,11 +80,11 @@ def shifts_list_keyboard(
     buttons = []
 
     for shift in shifts:
-        date_short = ".".join(shift["date"].split(".")[:2])
+        date_short = ".".join(shift["date"].split(".")[:2]) if "date" in shift else "—"
         buttons.append([
             {
                 "type": "callback",
-                "text": f"📅 {date_short} • {shift['pvz']} • {int(shift['income'])} ₽",
+                "text": f"📅 {date_short} • {shift.get('pvz', 'ПВЗ')} • {int(shift.get('income', 0))} ₽",
                 "payload": f"shift_detail:{shift['id']}:{month}:{page}"
             }
         ])
@@ -110,7 +111,7 @@ def fines_list_keyboard(
 
     for fine in fines:
         location = fine.get("pvz_name") or "Вне смены"
-        amount = int(fine.get("amount", 0))
+        amount = int(fine.get("amount", 0) or fine.get("fine_amount", 0))
         buttons.append([
             {
                 "type": "callback",
@@ -135,6 +136,43 @@ def fines_list_keyboard(
 def fine_detail_keyboard(page: int) -> list[dict]:
     buttons = [
         [{"type": "callback", "text": "⬅️ К списку штрафов", "payload": f"fines_page:{page}"}]
+    ]
+    return make_inline_keyboard(buttons)
+
+def prizes_list_keyboard(
+    prizes: list[dict],
+    page: int,
+    total_pages: int
+) -> list[dict]:
+    buttons = []
+
+    for prize in prizes:
+        amount = int(prize.get("amount", 0))
+        season_title = prize.get("season", "Премия")
+        buttons.append([
+            {
+                "type": "callback",
+                "text": f"🏆 {season_title} • +{amount:,} ₽",
+                "payload": f"prize_detail:{prize['id']}:{page}"
+            }
+        ])
+
+    nav_row = []
+    if page > 0:
+        nav_row.append({"type": "callback", "text": "⬅️ Назад", "payload": f"prizes_page:{page - 1}"})
+    if page < total_pages - 1:
+        nav_row.append({"type": "callback", "text": "➡️ Далее", "payload": f"prizes_page:{page + 1}"})
+    
+    if nav_row:
+        buttons.append(nav_row)
+
+    buttons.append([{"type": "callback", "text": "⬅️ Главное меню", "payload": "back_to_start"}])
+
+    return make_inline_keyboard(buttons)
+
+def prize_detail_keyboard(page: int) -> list[dict]:
+    buttons = [
+        [{"type": "callback", "text": "⬅️ К списку премий", "payload": f"prizes_page:{page}"}]
     ]
     return make_inline_keyboard(buttons)
 
