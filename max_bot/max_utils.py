@@ -54,6 +54,31 @@ def format_rubles(val: Any) -> str:
     except Exception:
         return "0,00 ₽"
 
+def get_shift_hours(shift: dict) -> float:
+    """Извлекает или вычисляет количество отработанных часов в смене."""
+    if "total_hours" in shift and shift["total_hours"] is not None:
+        try:
+            val = float(shift["total_hours"])
+            if val > 0:
+                return val
+        except (ValueError, TypeError):
+            pass
+
+    start_str = str(shift.get("start") or "").strip()
+    end_str = str(shift.get("end") or "").strip()
+    if start_str and end_str and ":" in start_str and ":" in end_str:
+        try:
+            sh, sm = map(int, start_str.split(":")[:2])
+            eh, em = map(int, end_str.split(":")[:2])
+            duration = (eh * 60 + em) - (sh * 60 + sm)
+            if duration < 0:
+                duration += 1440
+            return round(duration / 60.0, 2)
+        except Exception:
+            pass
+
+    return 0.0
+
 def mask_card(card: Optional[str]) -> str:
     digits = re.sub(r"\D", "", card or "")
     if len(digits) >= 16:
@@ -188,7 +213,6 @@ async def fetch_fines(max_id: str) -> list:
     except Exception as exc: logger.error(f"fetch_fines error: {exc}")
     return []
 
-# ПРЯМОЙ ЗАПРОС ПРЕМИЙ ИЗ БЭКЕНДА
 async def fetch_prizes(max_id: str) -> list:
     headers = {"X-Bot-Key": BOT_INTERNAL_KEY} if BOT_INTERNAL_KEY else {}
     prefix = "telegram" if REUSE_TELEGRAM_ENDPOINTS else "max"
@@ -244,7 +268,7 @@ def format_shift_details(shift: dict) -> str:
         "━━━━━━━━━━━━━━━━━━━\n"
         f"🏢 <b>ПВЗ:</b> {safe_value(shift.get('pvz'))}\n"
         f"🕒 <b>Время работы:</b> {safe_value(shift.get('start'))} - {safe_value(shift.get('end'))}\n"
-        f"⏱ <b>Всего часов:</b> {safe_value(shift.get('total_hours'), '0')} ч.\n"
+        f"⏱ <b>Всего часов:</b> {get_shift_hours(shift)} ч.\n"
         f"💼 <b>Должность:</b> {role_ru}\n"
         f"📌 <b>Статус:</b> {status_ru}\n\n"
         f"💰 <b>Заработано:</b> {format_rubles(raw_income)}\n"
@@ -295,7 +319,7 @@ def build_salary_sheet(shifts: list[dict], fines: list[dict], prizes: list[dict]
         shift_date = parse_shift_date(shift.get("date") or shift.get("start_time"))
         if shift_date and start_d <= shift_date <= end_d:
             total_income += float(shift.get("income", 0.0) or 0.0)
-            total_hours += float(shift.get("total_hours", 0.0) or 0.0)
+            total_hours += get_shift_hours(shift)
             shifts_count += 1
             if not (s_id := shift.get("id")) or int(s_id) not in standalone_shift_ids:
                 total_fines += float(shift.get("fine_amount", 0) or 0)

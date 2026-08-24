@@ -35,11 +35,12 @@ from app.schemas.auth import (
 )
 from app.schemas.user import UserOut, UpdateTimezoneRequest
 from app.services.telegram import (
-    upload_registration_docs_to_telegram, verify_telegram_id_token, exchange_vk_code_for_user_info
+    upload_registration_docs_to_telegram, verify_telegram_id_token, exchange_vk_code_for_user_info, file_url
 )
 from app.services.email import send_email_via_mailersend
 from app.services.push import add_notification
 from app.services.shift_tasks import get_safe_tz
+from app.routers.users import fetch_users_with_stats
 from max_bot.bot import process_bot_started, process_callback, process_message
 
 router = APIRouter(tags=["Auth"])
@@ -316,23 +317,55 @@ def max_login_associate(data: MaxAssociateRequest, x_bot_key: str = Header(""), 
 @router.get("/auth/profile-by-phone/{phone}", response_model=UserOut)
 def get_profile_by_phone(phone: str, x_bot_key: str = Header(""), db: Session = Depends(get_db)):
     tg_guard(x_bot_key)
-    return get_or_404(db, User, db.scalar(select(User.id).where(User.phone == re.sub(r"\D", "", phone))))
+    u = get_or_404(db, User, db.scalar(select(User.id).where(User.phone == re.sub(r"\D", "", phone))))
+    return fetch_users_with_stats(db, [u])[0]
 
 @router.get("/auth/max/profile/{max_id}", response_model=UserOut)
 def get_max_profile(max_id: str, x_bot_key: str = Header(""), db: Session = Depends(get_db)):
     tg_guard(x_bot_key)
-    return get_or_404(db, User, db.scalar(select(User.id).where(User.max_id == max_id)))
+    u = get_or_404(db, User, db.scalar(select(User.id).where(User.max_id == max_id)))
+    return fetch_users_with_stats(db, [u])[0]
 
 @router.get("/auth/max/shifts/{max_id}")
 def get_max_shifts(max_id: str, x_bot_key: str = Header(""), db: Session = Depends(get_db)):
     tg_guard(x_bot_key)
     u = get_or_404(db, User, db.scalar(select(User.id).where(User.max_id == max_id)))
     tz = get_safe_tz(u.timezone or "Europe/Moscow")
-    return [{
-        "id": s.id, "pvz": s.pvz_name, "date": s.start_time.astimezone(tz).strftime("%d.%m.%Y") if s.start_time else "-",
-        "start": s.start_time.astimezone(tz).strftime("%H:%M") if s.start_time else "-",
-        "end": s.end_time.astimezone(tz).strftime("%H:%M") if s.end_time else "-", "income": s.income, "status": s.status
-    } for s in db.scalars(select(Shift).where(Shift.user_id == u.id).order_by(Shift.start_time.desc())).all()]
+    shifts = db.scalars(select(Shift).where(Shift.user_id == u.id).order_by(Shift.start_time.desc())).all()
+    out = []
+    for s in shifts:
+        local_start = s.start_time.astimezone(tz) if s.start_time else None
+        local_end = s.end_time.astimezone(tz) if s.end_time else None
+        t_hours = round((s.end_time - s.start_time).total_seconds() / 3600.0, 2) if (s.end_time and s.start_time) else 0.0
+        out.append({
+            "id": s.id,
+            "pvz": s.pvz_name,
+            "date": local_start.strftime("%d.%m.%Y") if local_start else "-",
+            "start": local_start.strftime("%H:%M") if local_start else "-",
+            "end": local_end.strftime("%H:%M") if local_end else "-",
+            "start_time": s.start_time.isoformat() if s.start_time else None,
+            "end_time": s.end_time.isoformat() if s.end_time else None,
+            "income": s.income,
+            "status": s.status,
+            "shift_role": s.shift_role,
+            "rating": s.rating,
+            "box_count": s.box_count,
+            "fine_amount": s.fine_amount,
+            "fine_reason": s.fine_reason,
+            "next_staff_name": s.next_staff_name,
+            "next_staff_phone": s.next_staff_phone,
+            "total_hours": t_hours,
+            "pkg_mailka": s.pkg_mailka,
+            "pkg_medium": s.pkg_medium,
+            "pkg_large": s.pkg_large,
+            "tape": s.tape,
+            "re_16_25": s.re_16_25,
+            "re_25_40": s.re_25_40,
+            "re_30_40": s.re_30_40,
+            "re_50_60": s.re_50_60,
+            "re_70_80": s.re_70_80
+        })
+    return out
 
 @router.get("/auth/max/fines/{max_id}")
 def get_max_fines(max_id: str, x_bot_key: str = Header(""), db: Session = Depends(get_db)):
@@ -342,6 +375,27 @@ def get_max_fines(max_id: str, x_bot_key: str = Header(""), db: Session = Depend
     return [{
         "id": f.id, "amount": f.amount, "reason": f.reason, "created_at": f.created_at.astimezone(tz).strftime("%d.%m.%Y") if f.created_at else "-"
     } for f in db.scalars(select(StandaloneFine).where(StandaloneFine.user_id == u.id).order_by(StandaloneFine.created_at.desc())).all()]
+
+@router.get("/auth/max/prizes/{max_id}")
+def get_max_prizes(max_id: str, x_bot_key: str = Header(""), db: Session = Depends(get_db)):
+    tg_guard(x_bot_key)
+    u = get_or_404(db, User, db.scalar(select(User.id).where(User.max_id == max_id)))
+    tz = get_safe_tz(u.timezone or "Europe/Moscow")
+    prizes = db.scalars(
+        select(SeasonalPrize)
+        .where(SeasonalPrize.user_id == u.id)
+        .order_by(SeasonalPrize.created_at.desc())
+    ).all()
+    return [{
+        "id": p.id,
+        "amount": p.amount,
+        "season": p.season or "Премия",
+        "rank": p.rank or 0,
+        "congratulations": p.congratulations or "",
+        "reason": p.congratulations or "",
+        "created_at": p.created_at.astimezone(tz).strftime("%d.%m.%Y") if p.created_at else "-",
+        "date": p.created_at.astimezone(tz).strftime("%d.%m.%Y") if p.created_at else "-"
+    } for p in prizes]
 
 @router.post("/auth/max/update-timezone/{max_id}")
 def post_max_timezone(max_id: str, data: UpdateTimezoneRequest, x_bot_key: str = Header(""), db: Session = Depends(get_db)):
@@ -422,18 +476,49 @@ def bind_tg(data: TelegramBindRequest, db: Session = Depends(get_db)):
 @router.get("/auth/telegram/profile/{t_id}", response_model=UserOut)
 def tg_profile(t_id: str, x_bot_key: str = Header(""), db: Session = Depends(get_db)):
     tg_guard(x_bot_key)
-    return get_or_404(db, User, db.scalar(select(User.id).where(User.telegram_id == t_id)))
+    u = get_or_404(db, User, db.scalar(select(User.id).where(User.telegram_id == t_id)))
+    return fetch_users_with_stats(db, [u])[0]
 
 @router.get("/auth/telegram/shifts/{t_id}")
 def tg_shifts(t_id: str, x_bot_key: str = Header(""), db: Session = Depends(get_db)):
     tg_guard(x_bot_key)
     u = get_or_404(db, User, db.scalar(select(User.id).where(User.telegram_id == t_id)))
     tz = get_safe_tz(u.timezone or "Europe/Moscow")
-    return [{
-        "id": s.id, "pvz": s.pvz_name, "date": s.start_time.astimezone(tz).strftime("%d.%m.%Y") if s.start_time else "-",
-        "start": s.start_time.astimezone(tz).strftime("%H:%M") if s.start_time else "-",
-        "end": s.end_time.astimezone(tz).strftime("%H:%M") if s.end_time else "-", "income": s.income, "status": s.status
-    } for s in db.scalars(select(Shift).where(Shift.user_id == u.id).order_by(Shift.start_time.desc())).all()]
+    shifts = db.scalars(select(Shift).where(Shift.user_id == u.id).order_by(Shift.start_time.desc())).all()
+    out = []
+    for s in shifts:
+        local_start = s.start_time.astimezone(tz) if s.start_time else None
+        local_end = s.end_time.astimezone(tz) if s.end_time else None
+        t_hours = round((s.end_time - s.start_time).total_seconds() / 3600.0, 2) if (s.end_time and s.start_time) else 0.0
+        out.append({
+            "id": s.id,
+            "pvz": s.pvz_name,
+            "date": local_start.strftime("%d.%m.%Y") if local_start else "-",
+            "start": local_start.strftime("%H:%M") if local_start else "-",
+            "end": local_end.strftime("%H:%M") if local_end else "-",
+            "start_time": s.start_time.isoformat() if s.start_time else None,
+            "end_time": s.end_time.isoformat() if s.end_time else None,
+            "income": s.income,
+            "status": s.status,
+            "shift_role": s.shift_role,
+            "rating": s.rating,
+            "box_count": s.box_count,
+            "fine_amount": s.fine_amount,
+            "fine_reason": s.fine_reason,
+            "next_staff_name": s.next_staff_name,
+            "next_staff_phone": s.next_staff_phone,
+            "total_hours": t_hours,
+            "pkg_mailka": s.pkg_mailka,
+            "pkg_medium": s.pkg_medium,
+            "pkg_large": s.pkg_large,
+            "tape": s.tape,
+            "re_16_25": s.re_16_25,
+            "re_25_40": s.re_25_40,
+            "re_30_40": s.re_30_40,
+            "re_50_60": s.re_50_60,
+            "re_70_80": s.re_70_80
+        })
+    return out
 
 @router.get("/auth/telegram/fines/{t_id}")
 def tg_fines(t_id: str, x_bot_key: str = Header(""), db: Session = Depends(get_db)):
@@ -443,27 +528,6 @@ def tg_fines(t_id: str, x_bot_key: str = Header(""), db: Session = Depends(get_d
     return [{
         "id": f.id, "amount": f.amount, "reason": f.reason, "created_at": f.created_at.astimezone(tz).strftime("%d.%m.%Y") if f.created_at else "-"
     } for f in db.scalars(select(StandaloneFine).where(StandaloneFine.user_id == u.id).order_by(StandaloneFine.created_at.desc())).all()]
-
-@router.get("/auth/max/prizes/{max_id}")
-def get_max_prizes(max_id: str, x_bot_key: str = Header(""), db: Session = Depends(get_db)):
-    tg_guard(x_bot_key)
-    u = get_or_404(db, User, db.scalar(select(User.id).where(User.max_id == max_id)))
-    tz = get_safe_tz(u.timezone or "Europe/Moscow")
-    prizes = db.scalars(
-        select(SeasonalPrize)
-        .where(SeasonalPrize.user_id == u.id)
-        .order_by(SeasonalPrize.created_at.desc())
-    ).all()
-    return [{
-        "id": p.id,
-        "amount": p.amount,
-        "season": p.season or "Премия",
-        "rank": p.rank or 0,
-        "congratulations": p.congratulations or "",
-        "reason": p.congratulations or "",
-        "created_at": p.created_at.astimezone(tz).strftime("%d.%m.%Y") if p.created_at else "-",
-        "date": p.created_at.astimezone(tz).strftime("%d.%m.%Y") if p.created_at else "-"
-    } for p in prizes]
 
 @router.get("/auth/telegram/prizes/{t_id}")
 def tg_prizes(t_id: str, x_bot_key: str = Header(""), db: Session = Depends(get_db)):
