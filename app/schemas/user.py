@@ -32,7 +32,8 @@ class UserOut(BaseSchema):
     registration_url: str | None = None
     inn_url: str | None = None
     snils_url: str | None = None
-    avatar_url: str | None = None
+    avatar_url: str | None = None           # 👈 Миниатюра (быстрая)
+    avatar_full_url: str | None = None      # 👈 Оригинал высокого качества
     avatar_path: str | None = None
     timezone: str | None = "Europe/Moscow"
     assigned_pvz_ids: list[int] = Field(default_factory=list)

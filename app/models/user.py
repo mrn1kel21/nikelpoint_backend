@@ -41,8 +41,10 @@ class User(Base):
     snils_path: Mapped[str | None] = mapped_column(Text)
     
     # Хранение бинарных данных аватарки прямо в БД + метаданные
-    avatar_data: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
-    avatar_mime: Mapped[str | None] = mapped_column(String(64), default="image/webp", nullable=True)
+    avatar_data: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True) # Исходник (Full HD / 4K)
+    avatar_mime: Mapped[str | None] = mapped_column(String(64), default="image/jpeg", nullable=True)
+    avatar_thumb_data: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True) # Миниатюра (250x250)
+    avatar_thumb_mime: Mapped[str | None] = mapped_column(String(64), default="image/webp", nullable=True)
     avatar_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     
     # Хранение ID файла и ID сообщения в Telegram (резервный бэкап)

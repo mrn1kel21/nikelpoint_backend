@@ -1,11 +1,18 @@
+import io
 import os
 import re
 import traceback
 from typing import Literal, List
 from datetime import timedelta
-from fastapi import APIRouter, Depends, HTTPException, File, UploadFile, BackgroundTasks, Response
+from fastapi import APIRouter, Depends, HTTPException, File, UploadFile, BackgroundTasks, Response, Query
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
+
+try:
+    from PIL import Image as PILImage, ImageOps
+    HAS_PIL = True
+except ImportError:
+    HAS_PIL = False
 
 from app.core.database import get_db, save_obj, get_or_404
 from app.core.security import get_current_user, get_manager_user, get_current_admin, now_utc
@@ -23,6 +30,33 @@ from app.services.push import add_notification
 from app.core.config import validate_file, UPLOAD_DIR
 
 router = APIRouter(tags=["Users"])
+
+
+def create_avatar_thumbnail(image_bytes: bytes, max_size=(250, 250), quality=75) -> tuple[bytes, str]:
+    """Создает оптимизированную миниатюру WebP из исходного изображения."""
+    if not HAS_PIL:
+        return image_bytes, "image/webp"
+    try:
+        with PILImage.open(io.BytesIO(image_bytes)) as img:
+            img = ImageOps.exif_transpose(img) # Корректируем поворот камеры смартфона
+            img.thumbnail(max_size, PILImage.Resampling.LANCZOS)
+            
+            # Конвертируем в RGB если нужно
+            if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+                out_format = "WEBP"
+                mime = "image/webp"
+            else:
+                img = img.convert("RGB")
+                out_format = "WEBP"
+                mime = "image/webp"
+
+            buffer = io.BytesIO()
+            img.save(buffer, format=out_format, quality=quality, optimize=True)
+            return buffer.getvalue(), mime
+    except Exception as e:
+        print(f"[THUMBNAIL-ERROR] {e}")
+        return image_bytes, "image/webp"
+
 
 def fetch_users_with_stats(db: Session, users: List[User]) -> List[UserOut]:
     if not users:
@@ -70,13 +104,17 @@ def fetch_users_with_stats(db: Session, users: List[User]) -> List[UserOut]:
         raw_assigned = u.assigned_pvz_ids
         clean_assigned = list(raw_assigned) if raw_assigned else []
 
-        # Формируем ссылку на аватарку из БД
+        # Формируем ссылки: avatar_url (миниатюра) и avatar_full_url (исходник)
         avatar_url_val = None
-        if u.avatar_data is not None:
+        avatar_full_url_val = None
+
+        if u.avatar_data is not None or getattr(u, "avatar_thumb_data", None) is not None:
             v_param = int(u.avatar_updated_at.timestamp()) if u.avatar_updated_at else u.id
-            avatar_url_val = f"{backend_base}/users/{u.id}/avatar?v={v_param}"
+            avatar_url_val = f"{backend_base}/users/{u.id}/avatar?size=thumb&v={v_param}"
+            avatar_full_url_val = f"{backend_base}/users/{u.id}/avatar?size=full&v={v_param}"
         elif u.avatar_path:
             avatar_url_val = file_url(u.avatar_path)
+            avatar_full_url_val = file_url(u.avatar_path)
 
         dump.update({
             "id": u.id if u.id is not None else -1,
@@ -92,6 +130,7 @@ def fetch_users_with_stats(db: Session, users: List[User]) -> List[UserOut]:
             "inn_url": file_url(u.inn_path),
             "snils_url": file_url(u.snils_path),
             "avatar_url": avatar_url_val,
+            "avatar_full_url": avatar_full_url_val,
             "avatar_path": u.avatar_path,
             "main_shifts_count": main_counts.get(u.id, 0),
             "additional_shifts_count": add_counts.get(u.id, 0),
@@ -103,58 +142,37 @@ def fetch_users_with_stats(db: Session, users: List[User]) -> List[UserOut]:
         out_list.append(UserOut(**dump))
     return out_list
 
-def _assign_emp_logic(data: AssignEmployeeRequest, db: Session, bg_tasks: BackgroundTasks | None = None, manager_id: int | None = None):
-    pvz = get_or_404(db, PVZ, data.pvz_id, "ПВЗ не найден")
-    if manager_id and pvz.manager_user_id != manager_id:
-        raise HTTPException(403, "Не ваш ПВЗ")
-    
-    clean_req_phone = re.sub(r"\D", "", data.phone)
-    candidates = db.scalars(select(User).where(User.full_name == data.full_name)).all()
-    emp = next((u for u in candidates if re.sub(r"\D", "", u.phone or "") == clean_req_phone), None)
-
-    if not emp:
-        emp = db.scalar(select(User).where(User.full_name == data.full_name))
-
-    if not emp:
-        raise HTTPException(404, "Сотрудник с таким ФИО и телефоном не найден")
-
-    current_assigned = list(emp.assigned_pvz_ids or [])
-    if data.pvz_id not in current_assigned: 
-        emp.assigned_pvz_ids = current_assigned + [data.pvz_id]
-        
-    add_notification(
-        db, bg_tasks, emp.id, "Новое назначение на ПВЗ",
-        f"Вы были успешно прикреплены к ПВЗ «{pvz.name}».",
-        "success"
-    )
-    db.commit()
-    return {"status": "success"}
 
 @router.get("/users/{user_id}/avatar")
-def get_user_avatar(user_id: int, db: Session = Depends(get_db)):
-    """Публичная быстрая отдача аватарки напрямую из базы данных."""
+def get_user_avatar(
+    user_id: int,
+    size: Literal["thumb", "full"] = "thumb",
+    db: Session = Depends(get_db)
+):
+    """
+    Быстрая отдача аватара из базы данных.
+    ?size=thumb — легковесная сжатая миниатюра.
+    ?size=full  — оригинальное изображение без потери качества.
+    """
     user = db.get(User, user_id)
-    if not user or not user.avatar_data:
+    if not user or (not user.avatar_data and not getattr(user, "avatar_thumb_data", None)):
         raise HTTPException(status_code=404, detail="Аватар не найден")
 
-    media_type = user.avatar_mime or "image/webp"
+    if size == "full":
+        data = user.avatar_data or user.avatar_thumb_data
+        media_type = user.avatar_mime or "image/jpeg"
+    else:
+        data = getattr(user, "avatar_thumb_data", None) or user.avatar_data
+        media_type = getattr(user, "avatar_thumb_mime", None) or user.avatar_mime or "image/webp"
+
     return Response(
-        content=user.avatar_data,
+        content=data,
         media_type=media_type,
         headers={
             "Cache-Control": "public, max-age=86400, stale-while-revalidate=3600",
         }
     )
 
-@router.get("/auth/me", response_model=UserOut)
-def auth_me(u: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    return fetch_users_with_stats(db, [u])[0]
-
-@router.put("/auth/profile", response_model=UserOut)
-def update_profile(data: UpdateProfileRequest, u: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    for k, v in data.model_dump().items(): setattr(u, k, v)
-    save_obj(db, u)
-    return fetch_users_with_stats(db, [u])[0]
 
 @router.post("/auth/avatar", response_model=UserOut)
 async def upload_avatar(
@@ -162,15 +180,19 @@ async def upload_avatar(
     u: User = Depends(get_current_user), 
     db: Session = Depends(get_db)
 ):
+    """Загрузка аватара с сохранением оригинала и генерацией миниатюры."""
     try:
         await validate_file(file)
         
-        # 1. Считываем бинарные данные файла в память
+        # 1. Считываем байты оригинала
         await file.seek(0)
         file_bytes = await file.read()
-        mime_type = file.content_type or "image/webp"
+        mime_type = file.content_type or "image/jpeg"
 
-        # 2. Загружаем аватарку в Telegram как бэкап (безопасно, не блокируя работу при сбоях)
+        # 2. Генерируем сжатую миниатюру 250x250
+        thumb_bytes, thumb_mime = create_avatar_thumbnail(file_bytes, max_size=(250, 250), quality=75)
+
+        # 3. Резервный бэкап в Telegram
         tg_file_id = None
         tg_msg_id = None
         try:
@@ -180,19 +202,20 @@ async def upload_avatar(
         except Exception as tg_err:
             print(f"[TG-AVATAR-BACKUP-WARN] Не удалось отправить аватар в Telegram: {tg_err}")
 
-        # 3. Сохраняем изображение в базу данных
+        # 4. Сохраняем и оригинал, и миниатюру в БД
         if u.id != -1:
             db_user = db.get(User, u.id)
             if db_user:
-                # Удаляем старое сообщение в Telegram, если оно было
                 if db_user.avatar_message_id:
                     try:
                         await delete_telegram_message(db_user.avatar_message_id)
                     except Exception:
                         pass
 
-                db_user.avatar_data = file_bytes
+                db_user.avatar_data = file_bytes               # Исходник высокого качества
                 db_user.avatar_mime = mime_type
+                db_user.avatar_thumb_data = thumb_bytes         # Легкая миниатюра
+                db_user.avatar_thumb_mime = thumb_mime
                 db_user.avatar_updated_at = now_utc()
                 db_user.avatar_path = tg_file_id
                 db_user.avatar_message_id = int(tg_msg_id) if tg_msg_id else None
@@ -201,9 +224,10 @@ async def upload_avatar(
                 db.refresh(db_user)
                 u = db_user
         else:
-            # Для виртуального админа id: -1
             u.avatar_data = file_bytes
             u.avatar_mime = mime_type
+            u.avatar_thumb_data = thumb_bytes
+            u.avatar_thumb_mime = thumb_mime
             u.avatar_updated_at = now_utc()
             u.avatar_path = tg_file_id
             u.avatar_message_id = int(tg_msg_id) if tg_msg_id else None
@@ -215,6 +239,7 @@ async def upload_avatar(
         traceback.print_exc()
         db.rollback()
         raise HTTPException(status_code=500, detail=f"Ошибка сохранения аватара: {str(e)}")
+
 
 @router.delete("/auth/avatar", response_model=UserOut)
 async def delete_avatar(u: User = Depends(get_current_user), db: Session = Depends(get_db)):
@@ -240,6 +265,8 @@ async def delete_avatar(u: User = Depends(get_current_user), db: Session = Depen
             if db_user:
                 db_user.avatar_data = None
                 db_user.avatar_mime = None
+                db_user.avatar_thumb_data = None
+                db_user.avatar_thumb_mime = None
                 db_user.avatar_updated_at = None
                 db_user.avatar_path = None
                 db_user.avatar_message_id = None
@@ -249,6 +276,8 @@ async def delete_avatar(u: User = Depends(get_current_user), db: Session = Depen
         else:
             u.avatar_data = None
             u.avatar_mime = None
+            u.avatar_thumb_data = None
+            u.avatar_thumb_mime = None
             u.avatar_updated_at = None
             u.avatar_path = None
             u.avatar_message_id = None
@@ -259,6 +288,17 @@ async def delete_avatar(u: User = Depends(get_current_user), db: Session = Depen
     except Exception as e:
         db.rollback()
         raise HTTPException(status_code=500, detail=f"Ошибка удаления аватара: {str(e)}")
+
+
+@router.get("/auth/me", response_model=UserOut)
+def auth_me(u: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    return fetch_users_with_stats(db, [u])[0]
+
+@router.put("/auth/profile", response_model=UserOut)
+def update_profile(data: UpdateProfileRequest, u: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    for k, v in data.model_dump().items(): setattr(u, k, v)
+    save_obj(db, u)
+    return fetch_users_with_stats(db, [u])[0]
 
 @router.put("/users/me/selected-pvz", response_model=UserOut)
 def update_selected_pvz(req: UpdateSelectedPvz, u: User = Depends(get_current_user), db: Session = Depends(get_db)):
@@ -300,6 +340,33 @@ def get_unified_users(
         stmt = stmt.where(User.assigned_pvz_ids.overlap(list(ids)))
     users = db.scalars(stmt).all()
     return fetch_users_with_stats(db, users)
+
+def _assign_emp_logic(data: AssignEmployeeRequest, db: Session, bg_tasks: BackgroundTasks | None = None, manager_id: int | None = None):
+    pvz = get_or_404(db, PVZ, data.pvz_id, "ПВЗ не найден")
+    if manager_id and pvz.manager_user_id != manager_id:
+        raise HTTPException(403, "Не ваш ПВЗ")
+    
+    clean_req_phone = re.sub(r"\D", "", data.phone)
+    candidates = db.scalars(select(User).where(User.full_name == data.full_name)).all()
+    emp = next((u for u in candidates if re.sub(r"\D", "", u.phone or "") == clean_req_phone), None)
+
+    if not emp:
+        emp = db.scalar(select(User).where(User.full_name == data.full_name))
+
+    if not emp:
+        raise HTTPException(404, "Сотрудник с таким ФИО и телефоном не найден")
+
+    current_assigned = list(emp.assigned_pvz_ids or [])
+    if data.pvz_id not in current_assigned: 
+        emp.assigned_pvz_ids = current_assigned + [data.pvz_id]
+        
+    add_notification(
+        db, bg_tasks, emp.id, "Новое назначение на ПВЗ",
+        f"Вы были успешно прикреплены к ПВЗ «{pvz.name}».",
+        "success"
+    )
+    db.commit()
+    return {"status": "success"}
 
 @router.put("/admin/update_role")
 def admin_update_role(data: UpdateUserRoleRequest, bg_tasks: BackgroundTasks, db: Session = Depends(get_db), adm: str = Depends(get_current_admin)):

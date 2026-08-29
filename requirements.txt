@@ -14,3 +14,4 @@ pywebpush
 resend
 python-magic
 slowapi
+pillow
