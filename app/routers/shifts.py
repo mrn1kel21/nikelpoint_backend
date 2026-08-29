@@ -1,3 +1,4 @@
+import os
 from datetime import datetime, timezone
 from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks, Query
@@ -225,12 +226,15 @@ def get_leaderboard(
 
     season_key = f"{cur_year}-Q{cur_quarter}-{role}"
 
+    # Добавлены поля avatar_data IS NOT NULL и avatar_updated_at
     query = text("""
         SELECT 
             u.id, 
             u.full_name, 
             u.login, 
             u.avatar_path,
+            (u.avatar_data IS NOT NULL) as has_avatar,
+            u.avatar_updated_at,
             COALESCE(SUM(CASE WHEN s.status IN ('closed', 'forced_closed') THEN 1 ELSE 0 END), 0) as total_count
         FROM users u
         LEFT JOIN shifts s ON u.id = s.user_id AND s.shift_role = :role AND s.start_time >= :start_date AND s.start_time < :end_date
@@ -240,13 +244,23 @@ def get_leaderboard(
     """)
     result = db.execute(query, {"role": role, "start_date": start_date, "end_date": end_date}).fetchall()
     
+    backend_base = os.getenv("BACKEND_URL", "https://api.mrnikel.ru").rstrip("/")
     leaderboard_list = []
+
     for idx, row in enumerate(result):
+        # Формируем корректную ссылку на аватарку из БД
+        avatar_url = None
+        if getattr(row, "has_avatar", False):
+            v_param = int(row.avatar_updated_at.timestamp()) if row.avatar_updated_at else row.id
+            avatar_url = f"{backend_base}/users/{row.id}/avatar?v={v_param}"
+        elif row.avatar_path:
+            avatar_url = file_url(row.avatar_path)
+
         leaderboard_list.append({
             "id": row.id,
             "full_name": row.full_name or row.login,
             "login": row.login,
-            "avatar_url": file_url(row.avatar_path) if row.avatar_path else None,
+            "avatar_url": avatar_url,
             "total_count": int(row.total_count),
             "rank": idx + 1
         })
