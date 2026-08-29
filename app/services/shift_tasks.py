@@ -1,3 +1,7 @@
+# ================================================================================
+# FILE: app/services/shift_tasks.py
+# ================================================================================
+
 import asyncio
 import re
 from datetime import datetime, timedelta, timezone
@@ -6,11 +10,13 @@ from sqlalchemy.orm import Session
 
 from app.core.database import SessionLocal
 from app.core.config import SHIFT_KEYS
+from app.models.user import User  # 👈 Добавлен недостающий импорт
 from app.models.pvz import PVZ
 from app.models.shift import Shift, ShiftRate
 from app.models.common import StandaloneFine, SeasonalPrize
 from app.schemas.shift import ShiftStats
 from app.services.push import add_notification
+
 
 def get_tz_offset_hours(tz_name: str | None) -> int:
     if not tz_name:
@@ -31,10 +37,12 @@ def get_tz_offset_hours(tz_name: str | None) -> int:
         dt = datetime.now(ZoneInfo(tz_name))
         return int(dt.utcoffset().total_seconds() / 3600)
     except Exception:
-        return 0
+        return 3
+
 
 def get_safe_tz(tz_name: str | None) -> timezone:
     return timezone(timedelta(hours=get_tz_offset_hours(tz_name)))
+
 
 def format_season_text_ru(season_key: str) -> str:
     if not season_key:
@@ -54,6 +62,7 @@ def format_season_text_ru(season_key: str) -> str:
             
     return f"{q_name} {year} ({role_name})" if role_name else f"{q_name} {year}"
 
+
 def is_valid_timezone_name(tz_name: str) -> bool:
     try:
         from zoneinfo import ZoneInfo
@@ -63,20 +72,31 @@ def is_valid_timezone_name(tz_name: str) -> bool:
         pattern = re.compile(r"^[A-Za-z0-9_\-]+(/[A-Za-z0-9_\-]+)+$")
         return bool(pattern.match(tz_name))
 
+
 def localize_datetime(dt: datetime | None, tz_name: str | None) -> datetime | None:
     if not dt: return None
     if dt.tzinfo is None: dt = dt.replace(tzinfo=timezone.utc)
     return dt.astimezone(get_safe_tz(tz_name))
+
 
 def get_rate_for_role(db: Session, role: str | None) -> int:
     role = role or "main_employee"
     rate_obj = db.scalar(select(ShiftRate).where(ShiftRate.role == role))
     return rate_obj.rate if rate_obj else 0
 
+
 def shift_stats(obj) -> dict:
     return {k: getattr(obj, k, 0) for k in SHIFT_KEYS}
 
+
 def _format_prize_history(p: SeasonalPrize, db: Session | None = None) -> dict:
+    tz_name = "Europe/Moscow"
+    if db and getattr(p, "user_id", None):
+        user_obj = db.get(User, p.user_id)
+        if user_obj and user_obj.timezone:
+            tz_name = user_obj.timezone
+
+    local_created = localize_datetime(p.created_at, tz_name) if p.created_at else None
     is_seasonal = bool(p.rank and p.rank > 0 and p.season and p.season != "Премия")
     return {
         "id": f"prize-{p.id}",
@@ -88,19 +108,20 @@ def _format_prize_history(p: SeasonalPrize, db: Session | None = None) -> dict:
         "season": p.season if is_seasonal else "Премия",
         "rank": p.rank if is_seasonal else 0,
         "is_seasonal": is_seasonal,
-        "date": p.created_at.strftime("%d.%m.%Y") if p.created_at else "",
-        "start": p.created_at.strftime("%H:%M") if p.created_at else "",
+        "date": local_created.strftime("%d.%m.%Y") if local_created else "",
+        "start": local_created.strftime("%H:%M") if local_created else "",
         "created_at": p.created_at.isoformat() if p.created_at else None,
         "sortDate": p.created_at.isoformat() if p.created_at else None,
         "status": "closed",
         "pvz": "Сезонная премия" if is_seasonal else "Премия"
     }
 
+
 def _format_history(item: Shift | StandaloneFine, is_shift: bool, db: Session | None = None) -> dict:
     start_time_raw = item.start_time if is_shift else item.created_at
     end_time_raw = getattr(item, "end_time", None)
 
-    # Определяем часовой пояс пользователя или ПВЗ
+    # Автоопределение часового пояса пользователя
     tz_name = "Europe/Moscow"
     if db and getattr(item, "user_id", None):
         user_obj = db.get(User, item.user_id)
@@ -109,7 +130,7 @@ def _format_history(item: Shift | StandaloneFine, is_shift: bool, db: Session | 
 
     local_start = localize_datetime(start_time_raw, tz_name) if start_time_raw else None
     local_end = localize_datetime(end_time_raw, tz_name) if end_time_raw else None
-
+    
     def format_iso(dt: datetime | None) -> str | None:
         if not dt:
             return None
@@ -153,7 +174,7 @@ def _format_history(item: Shift | StandaloneFine, is_shift: bool, db: Session | 
         "end_time": format_iso(end_time_raw),
         "created_at": format_iso(item.created_at) if hasattr(item, "created_at") else format_iso(start_time_raw),
         "income": getattr(item, "income", 0), 
-        "userName": item.user_full_name,
+        "userName": getattr(item, "user_full_name", None),
         "status": getattr(item, "status", "closed"), 
         "is_forced": False,
         "shift_role": getattr(item, "shift_role", None), 
@@ -168,6 +189,7 @@ def _format_history(item: Shift | StandaloneFine, is_shift: bool, db: Session | 
         "fines": shift_fines_list
     }
     return {**base, **(shift_stats(item) if is_shift else ShiftStats().model_dump())}
+
 
 async def auto_close_expired_shifts():
     db = SessionLocal()
@@ -217,6 +239,7 @@ async def auto_close_expired_shifts():
         db.rollback()
     finally:
         db.close()
+
 
 async def auto_close_shifts_loop():
     while True:
