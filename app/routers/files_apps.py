@@ -118,6 +118,7 @@ async def serve_file(file_id: str):
             file_bytes = file_res.content
 
             try:
+                UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
                 local_cached.write_bytes(file_bytes)
             except Exception as e:
                 print(f"[CACHE-FILE-ERROR] {e}")

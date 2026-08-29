@@ -63,6 +63,11 @@ def fetch_users_with_stats(db: Session, users: List[User]) -> List[UserOut]:
     out_list = []
     for u in users:
         dump = {c.name: getattr(u, c.name) for c in User.__table__.columns}
+        
+        # Гарантируем корректный список для assigned_pvz_ids
+        raw_assigned = u.assigned_pvz_ids
+        clean_assigned = list(raw_assigned) if raw_assigned else []
+
         dump.update({
             "passport_url": file_url(u.passport_path),
             "registration_url": file_url(u.registration_path),
@@ -75,7 +80,7 @@ def fetch_users_with_stats(db: Session, users: List[User]) -> List[UserOut]:
             "has_active_shift": u.id in active_shift_user_ids,
             "has_pin_code": bool(u.pin_code_hash),
             "seasonal_prizes": prizes_map.get(u.id, []),
-            "assigned_pvz_ids": u.assigned_pvz_ids if u.assigned_pvz_ids is not None else []
+            "assigned_pvz_ids": clean_assigned
         })
         out_list.append(UserOut(**dump))
     return out_list
@@ -95,8 +100,9 @@ def _assign_emp_logic(data: AssignEmployeeRequest, db: Session, bg_tasks: Backgr
     if not emp:
         raise HTTPException(404, "Сотрудник с таким ФИО и телефоном не найден")
 
-    if data.pvz_id not in (emp.assigned_pvz_ids or []): 
-        emp.assigned_pvz_ids = (emp.assigned_pvz_ids or []) + [data.pvz_id]
+    current_assigned = list(emp.assigned_pvz_ids or [])
+    if data.pvz_id not in current_assigned: 
+        emp.assigned_pvz_ids = current_assigned + [data.pvz_id]
         
     add_notification(
         db, bg_tasks, emp.id, "Новое назначение на ПВЗ",
@@ -127,16 +133,17 @@ async def upload_avatar(
         caption = f"👤 Аватар пользователя\n🆔 ID: {u.id}\n📋 ФИО: {u.full_name or u.login}"
         file_id, msg_id = await upload_avatar_to_telegram(file, caption)
         
+        # Удаляем предыдущее сообщение с аватаром из Telegram
         if u.avatar_message_id:
             try:
                 await delete_telegram_message(u.avatar_message_id)
             except Exception as del_err:
-                print(f"[AVATAR-DEL-WARN] {del_err}")
+                print(f"[AVATAR-DEL-OLD-WARN] {del_err}")
                 
         u.avatar_path = file_id
-        u.avatar_message_id = msg_id
+        u.avatar_message_id = int(msg_id) if msg_id else None
+        
         db.commit()
-        db.refresh(u)
         
         return fetch_users_with_stats(db, [u])[0]
     except HTTPException:
@@ -167,7 +174,6 @@ async def delete_avatar(u: User = Depends(get_current_user), db: Session = Depen
         u.avatar_path = None
         u.avatar_message_id = None
         db.commit()
-        db.refresh(u)
         return fetch_users_with_stats(db, [u])[0]
     except HTTPException:
         raise
@@ -237,8 +243,9 @@ def mgr_rem_emp_access(u_id: int, p_id: int, bg_tasks: BackgroundTasks, db: Sess
     emp, pvz = get_or_404(db, User, u_id), get_or_404(db, PVZ, p_id)
     if u.role == "manager" and pvz.manager_user_id != u.id: raise HTTPException(403, "Вы не руководитель")
     
-    if p_id in (emp.assigned_pvz_ids or []):
-        emp.assigned_pvz_ids = [p for p in (emp.assigned_pvz_ids or []) if p != p_id]
+    current_assigned = list(emp.assigned_pvz_ids or [])
+    if p_id in current_assigned:
+        emp.assigned_pvz_ids = [p for p in current_assigned if p != p_id]
         if emp.selected_pvz_id == p_id: emp.selected_pvz_id, emp.selected_pvz_expires_at = None, None
         add_notification(db, bg_tasks, emp.id, "Доступ к ПВЗ отозван", f"Доступ к ПВЗ «{pvz.name}» отозван руководителем.", "error")
         db.commit()

@@ -1,5 +1,5 @@
 from datetime import datetime, timezone
-from sqlalchemy import String, Text, Integer, ForeignKey, DateTime, Boolean
+from sqlalchemy import String, Text, Integer, BigInteger, ForeignKey, DateTime, Boolean
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.orm import Mapped, mapped_column
 from app.core.database import Base
@@ -40,12 +40,13 @@ class User(Base):
     inn_path: Mapped[str | None] = mapped_column(Text)
     snils_path: Mapped[str | None] = mapped_column(Text)
     
+    # Хранение ID файла и ID сообщения в Telegram
     avatar_path: Mapped[str | None] = mapped_column(Text, nullable=True)
-    avatar_message_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    avatar_message_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     
     lite_mode: Mapped[bool] = mapped_column(default=False)
     use_bottom_menu: Mapped[bool] = mapped_column(default=False)
-    selected_pvz_id: Mapped[int | None]
+    selected_pvz_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     selected_pvz_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     assigned_pvz_ids: Mapped[list[int]] = mapped_column(ARRAY(Integer), server_default="{}", default=list)
     timezone: Mapped[str | None] = mapped_column(String(64), default="Europe/Moscow", server_default="Europe/Moscow")

@@ -1,23 +1,23 @@
 import re
 from datetime import datetime
-from pydantic import BaseModel, EmailStr, field_validator
+from pydantic import BaseModel, EmailStr, Field, field_validator
 from app.schemas.base import BaseSchema
 from app.core.config import ALLOWED_USER_ROLES
 
 class SeasonalPrizeOut(BaseSchema):
     id: int
-    season: str
-    rank: int
-    amount: int
-    congratulations: str
-    created_at: datetime
+    season: str = "Премия"
+    rank: int = 0
+    amount: int = 0
+    congratulations: str = ""
+    created_at: datetime | None = None
 
 class UserOut(BaseSchema):
     id: int
     login: str
-    email: EmailStr
-    role: str
-    is_active: bool
+    email: str
+    role: str = "user"
+    is_active: bool = True
     lite_mode: bool = False
     use_bottom_menu: bool = True
     selected_pvz_id: int | None = None
@@ -35,7 +35,7 @@ class UserOut(BaseSchema):
     avatar_url: str | None = None
     avatar_path: str | None = None
     timezone: str | None = "Europe/Moscow"
-    assigned_pvz_ids: list[int] = []
+    assigned_pvz_ids: list[int] = Field(default_factory=list)
     telegram_id: str | None = None
     max_id: str | None = None
     yandex_id: str | None = None
@@ -43,12 +43,12 @@ class UserOut(BaseSchema):
     google_id: str | None = None
     mailru_id: str | None = None
     is_email_verified: bool = False
-    created_at: datetime
+    created_at: datetime | None = None
     main_shifts_count: int = 0
     additional_shifts_count: int = 0
     has_active_shift: bool = False
     has_pin_code: bool = False
-    seasonal_prizes: list[SeasonalPrizeOut] = []
+    seasonal_prizes: list[SeasonalPrizeOut] = Field(default_factory=list)
 
 class UpdateProfileRequest(BaseSchema):
     full_name: str

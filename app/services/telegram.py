@@ -89,6 +89,7 @@ async def upload_to_telegram(file: UploadFile, caption: str | None = None) -> st
         file_id = result['result']['document']['file_id']
         
         try:
+            UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
             safe_name = re.sub(r"[^a-zA-Z0-9_\-.]", "_", file_id)
             (UPLOAD_DIR / safe_name).write_bytes(content)
         except Exception:
@@ -129,6 +130,7 @@ async def upload_avatar_to_telegram(file: UploadFile, caption: str) -> tuple[str
         msg_id = msg.get('message_id', 0)
             
         try:
+            UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
             safe_name = re.sub(r"[^a-zA-Z0-9_\-.]", "_", file_id)
             (UPLOAD_DIR / safe_name).write_bytes(content)
         except Exception as e:
@@ -170,6 +172,7 @@ async def upload_files_to_telegram(files: list[UploadFile], caption: str) -> lis
             raise HTTPException(500, "Ошибка отправки файлов")
             
         file_ids = [item["document"]["file_id"] for item in result["result"]]
+        UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
         for fid, attach in zip(file_ids, file_bytes_map.keys()):
             try:
                 safe_name = re.sub(r"[^a-zA-Z0-9_\-.]", "_", fid)
