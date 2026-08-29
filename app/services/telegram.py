@@ -1,6 +1,8 @@
 import json
 import time
 import httpx
+import os
+import re
 from jose import jwt, JWTError
 from fastapi import UploadFile, HTTPException
 from pathlib import Path
@@ -8,7 +10,8 @@ from pathlib import Path
 from app.core.config import (
     TELEGRAM_BOT_TOKEN, TELEGRAM_STORAGE_CHAT_ID,
     TELEGRAM_CLIENT_ID, TELEGRAM_CLIENT_ID_ANDROID,
-    VK_CLIENT_ID, VK_CLIENT_ID_ANDROID, VK_CLIENT_SECRET, VK_CLIENT_SECRET_ANDROID
+    VK_CLIENT_ID, VK_CLIENT_ID_ANDROID, VK_CLIENT_SECRET, VK_CLIENT_SECRET_ANDROID,
+    UPLOAD_DIR
 )
 
 TELEGRAM_JWKS_URL = "https://oauth.telegram.org/.well-known/jwks.json"
@@ -67,35 +70,63 @@ async def verify_telegram_id_token(id_token: str) -> dict:
 async def upload_to_telegram(file: UploadFile, caption: str | None = None) -> str:
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_STORAGE_CHAT_ID: 
         raise HTTPException(500, "Хранилище Telegram не настроено")
+        
+    await file.seek(0)
+    content = await file.read()
+    filename = file.filename or "file.bin"
+    content_type = file.content_type or "application/octet-stream"
+
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendDocument"
     async with httpx.AsyncClient(timeout=30.0) as client:
         data = {'chat_id': TELEGRAM_STORAGE_CHAT_ID}
         if caption:
             data['caption'] = caption
-        res = await client.post(url, data=data, files={'document': (file.filename, file.file, file.content_type)})
+        res = await client.post(url, data=data, files={'document': (filename, content, content_type)})
         res.raise_for_status()
         result = res.json()
         if not result.get("ok"):
             raise HTTPException(500, "Ошибка загрузки файла в Telegram")
-        return result['result']['document']['file_id']
+        file_id = result['result']['document']['file_id']
+        
+        # Кэшируем локально
+        try:
+            safe_name = re.sub(r"[^a-zA-Z0-9_\-.]", "_", file_id)
+            (UPLOAD_DIR / safe_name).write_bytes(content)
+        except Exception:
+            pass
+            
+        return file_id
 
 async def upload_avatar_to_telegram(file: UploadFile, caption: str) -> tuple[str, int]:
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_STORAGE_CHAT_ID:
         raise HTTPException(500, "Хранилище Telegram не настроено")
+        
+    await file.seek(0)
+    content = await file.read()
+    filename = file.filename or "avatar.webp"
+    content_type = file.content_type or "image/webp"
+
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendDocument"
     async with httpx.AsyncClient(timeout=30.0) as client:
         data = {'chat_id': TELEGRAM_STORAGE_CHAT_ID, 'caption': caption}
-        res = await client.post(url, data=data, files={'document': (file.filename, file.file, file.content_type)})
+        res = await client.post(url, data=data, files={'document': (filename, content, content_type)})
         res.raise_for_status()
         result = res.json()
         if not result.get("ok"): 
             raise HTTPException(500, "Ошибка загрузки аватарки")
         msg = result['result']
         
-        file_id = msg.get('document', {}).get('file_id') or msg.get('photo', [{}])[-1].get('file_id')
+        file_id = msg.get('document', {}).get('file_id') or (msg.get('photo', [{}])[-1].get('file_id') if msg.get('photo') else None)
         if not file_id:
             raise HTTPException(500, "Telegram API не вернул file_id")
             
+        # Сразу сохраняем аватарку в локальный кэш сервера
+        try:
+            safe_name = re.sub(r"[^a-zA-Z0-9_\-.]", "_", file_id)
+            (UPLOAD_DIR / safe_name).write_bytes(content)
+        except Exception as e:
+            print(f"[CACHE-AVATAR-ERROR] {e}")
+
         return file_id, msg['message_id']
 
 async def delete_telegram_message(message_id: int):
@@ -111,12 +142,18 @@ async def delete_telegram_message(message_id: int):
 async def upload_files_to_telegram(files: list[UploadFile], caption: str) -> list[str]:
     if len(files) == 1:
         return [await upload_to_telegram(files[0], caption)]
+        
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMediaGroup"
     media, multipart_files = [], {}
+    file_bytes_map = {}
+    
     for i, f in enumerate(files):
         attach = f"file{i}"
         media.append({"type": "document", "media": f"attach://{attach}", **({"caption": caption} if i == len(files)-1 else {})})
-        multipart_files[attach] = (f.filename, f.file, f.content_type)
+        await f.seek(0)
+        c = await f.read()
+        file_bytes_map[attach] = c
+        multipart_files[attach] = (f.filename, c, f.content_type)
     
     async with httpx.AsyncClient(timeout=60.0) as client:
         res = await client.post(url, data={"chat_id": TELEGRAM_STORAGE_CHAT_ID, "media": json.dumps(media)}, files=multipart_files)
@@ -124,7 +161,15 @@ async def upload_files_to_telegram(files: list[UploadFile], caption: str) -> lis
         result = res.json()
         if not result.get("ok"):
             raise HTTPException(500, "Ошибка отправки файлов")
-        return [item["document"]["file_id"] for item in result["result"]]
+            
+        file_ids = [item["document"]["file_id"] for item in result["result"]]
+        for fid, attach in zip(file_ids, file_bytes_map.keys()):
+            try:
+                safe_name = re.sub(r"[^a-zA-Z0-9_\-.]", "_", fid)
+                (UPLOAD_DIR / safe_name).write_bytes(file_bytes_map[attach])
+            except Exception:
+                pass
+        return file_ids
 
 async def upload_registration_docs_to_telegram(
     user_id: int, login: str, full_name: str,
@@ -142,7 +187,8 @@ async def upload_registration_docs_to_telegram(
         caption = f"👤 ID: {user_id}\n📝 Логин: {login}\n📋 ФИО: {full_name}\n📂 Тип: {doc_type}"
         media.append({"type": "document", "media": f"attach://{attach}", "caption": caption})
         await f.seek(0)
-        multipart_files[attach] = (f.filename, f.file, f.content_type)
+        c = await f.read()
+        multipart_files[attach] = (f.filename, c, f.content_type)
         
     async with httpx.AsyncClient(timeout=60.0) as client:
         res = await client.post(url, data={"chat_id": TELEGRAM_STORAGE_CHAT_ID, "media": json.dumps(media)}, files=multipart_files)
@@ -187,5 +233,13 @@ async def exchange_vk_code_for_user_info(
         return target_uid or None, target_email or None
 
 def file_url(p: str | None) -> str | None:
-    """Формирует относительный URL для скачивания файла."""
-    return f"/files/{Path(p).name}" if p else None
+    """Формирует абсолютный URL для скачивания файла с API бэкенда."""
+    if not p:
+        return None
+    if p.startswith("http://") or p.startswith("https://"):
+        return p
+    if p.startswith("/files/"):
+        backend_url = os.getenv("BACKEND_URL", "https://api.mrnikel.ru").rstrip("/")
+        return f"{backend_url}{p}"
+    backend_url = os.getenv("BACKEND_URL", "https://api.mrnikel.ru").rstrip("/")
+    return f"{backend_url}/files/{p}"

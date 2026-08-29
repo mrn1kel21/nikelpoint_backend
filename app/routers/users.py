@@ -113,16 +113,40 @@ async def upload_avatar(file: UploadFile = File(...), u: User = Depends(get_curr
     await validate_file(file)
     caption = f"👤 Аватар пользователя\n🆔 ID: {u.id}\n📋 ФИО: {u.full_name or u.login}"
     file_id, msg_id = await upload_avatar_to_telegram(file, caption)
-    if u.avatar_message_id: await delete_telegram_message(u.avatar_message_id)
-    u.avatar_path, u.avatar_message_id = file_id, msg_id
+    
+    if u.avatar_message_id: 
+        try:
+            await delete_telegram_message(u.avatar_message_id)
+        except Exception:
+            pass
+            
+    u.avatar_path = file_id
+    u.avatar_message_id = msg_id
     db.commit()
+    db.refresh(u)
     return fetch_users_with_stats(db, [u])[0]
 
 @router.delete("/auth/avatar", response_model=UserOut)
 async def delete_avatar(u: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    if u.avatar_message_id: await delete_telegram_message(u.avatar_message_id)
-    u.avatar_path, u.avatar_message_id = None, None
+    if u.avatar_message_id: 
+        try:
+            await delete_telegram_message(u.avatar_message_id)
+        except Exception:
+            pass
+            
+    if u.avatar_path:
+        safe_name = re.sub(r"[^a-zA-Z0-9_\-.]", "_", u.avatar_path)
+        cached_file = UPLOAD_DIR / safe_name
+        if cached_file.exists():
+            try:
+                cached_file.unlink()
+            except Exception:
+                pass
+                
+    u.avatar_path = None
+    u.avatar_message_id = None
     db.commit()
+    db.refresh(u)
     return fetch_users_with_stats(db, [u])[0]
 
 @router.put("/users/me/selected-pvz", response_model=UserOut)

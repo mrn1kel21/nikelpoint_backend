@@ -1,8 +1,9 @@
 import mimetypes
+import re
 from typing import Literal
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, File, UploadFile, Form, BackgroundTasks
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, Response
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -82,39 +83,61 @@ async def upload_report(
 
 @router.get("/files/{file_id:path}")
 async def serve_file(file_id: str):
-    """Публичный эндпоинт для раздачи аватарок, фото смен и документов в браузере."""
-    safe_path = (UPLOAD_DIR / file_id).resolve()
-    if safe_path.is_relative_to(UPLOAD_DIR) and safe_path.is_file():
-        return FileResponse(safe_path)
-    
+    """Публичный эндпоинт для раздачи аватарок, фото смен и документов в браузере с локальным кэшированием."""
+    # 1. Проверяем локальный файл
+    safe_name = re.sub(r"[^a-zA-Z0-9_\-.]", "_", file_id)
+    local_cached = UPLOAD_DIR / safe_name
+    if local_cached.is_file():
+        media_type = mimetypes.guess_type(str(local_cached))[0] or "image/webp"
+        return FileResponse(
+            local_cached,
+            media_type=media_type,
+            headers={"Cache-Control": "public, max-age=31536000, immutable"}
+        )
+
+    if not TELEGRAM_BOT_TOKEN:
+        raise HTTPException(500, "Telegram Bot Token не настроен")
+
+    # 2. Скачиваем файл из Telegram и кэшируем
     try:
         async with httpx.AsyncClient(timeout=30.0) as client:
-            res = await client.get(f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/getFile", params={"file_id": file_id})
+            res = await client.get(
+                f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/getFile",
+                params={"file_id": file_id}
+            )
             if not res.is_success:
                 raise HTTPException(404, "Файл не найден в Telegram")
-            
-            data = res.json()
-            if not data or not data.get("ok") or "result" not in data or "file_path" not in data["result"]:
-                raise HTTPException(404, "Файл не найден или устарел в Telegram")
-                
-            file_path = data['result']['file_path']
-            url = f"https://api.telegram.org/file/bot{TELEGRAM_BOT_TOKEN}/{file_path}"
-    except httpx.RequestError:
-        raise HTTPException(502, "Ошибка подключения к серверам Telegram.")
-        
-    async def stream_gen():
-        try:
-            async with httpx.AsyncClient(timeout=60.0) as stream_client:
-                async with stream_client.stream("GET", url) as r:
-                    async for chunk in r.aiter_bytes(chunk_size=8192):
-                        yield chunk
-        except httpx.RequestError:
-            pass
 
-    return StreamingResponse(
-        stream_gen(), 
-        media_type=mimetypes.guess_type(file_path)[0] or "application/octet-stream"
-    )
+            data = res.json()
+            if not data.get("ok") or "result" not in data or "file_path" not in data["result"]:
+                raise HTTPException(404, "Файл не найден или устарел в Telegram")
+
+            tg_file_path = data["result"]["file_path"]
+            download_url = f"https://api.telegram.org/file/bot{TELEGRAM_BOT_TOKEN}/{tg_file_path}"
+
+            file_res = await client.get(download_url)
+            if not file_res.is_success:
+                raise HTTPException(404, "Не удалось скачать файл из Telegram")
+
+            file_bytes = file_res.content
+
+            # Сохраняем в кэш
+            try:
+                local_cached.write_bytes(file_bytes)
+            except Exception as e:
+                print(f"[CACHE-FILE-ERROR] {e}")
+
+            media_type = mimetypes.guess_type(tg_file_path)[0] or "image/webp"
+            return Response(
+                content=file_bytes,
+                media_type=media_type,
+                headers={"Cache-Control": "public, max-age=31536000, immutable"}
+            )
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"[SERVE-FILE-ERROR] {e}")
+        raise HTTPException(502, f"Ошибка загрузки файла: {e}")
 
 @router.get("/stored-files", response_model=list[StoredFileOut])
 def get_stored_files(
