@@ -62,13 +62,20 @@ def fetch_users_with_stats(db: Session, users: List[User]) -> List[UserOut]:
     
     out_list = []
     for u in users:
-        dump = {c.name: getattr(u, c.name) for c in User.__table__.columns}
+        dump = {c.name: getattr(u, c.name, None) for c in User.__table__.columns}
         
-        # Гарантируем корректный список для assigned_pvz_ids
         raw_assigned = u.assigned_pvz_ids
         clean_assigned = list(raw_assigned) if raw_assigned else []
 
         dump.update({
+            "id": u.id if u.id is not None else -1,
+            "login": u.login or "user",
+            "email": u.email or "user@domain.local",
+            "role": u.role or "user",
+            "is_active": bool(u.is_active if u.is_active is not None else True),
+            "lite_mode": bool(u.lite_mode or False),
+            "use_bottom_menu": bool(u.use_bottom_menu if u.use_bottom_menu is not None else True),
+            "is_email_verified": bool(u.is_email_verified or False),
             "passport_url": file_url(u.passport_path),
             "registration_url": file_url(u.registration_path),
             "inn_url": file_url(u.inn_path),
@@ -133,18 +140,25 @@ async def upload_avatar(
         caption = f"👤 Аватар пользователя\n🆔 ID: {u.id}\n📋 ФИО: {u.full_name or u.login}"
         file_id, msg_id = await upload_avatar_to_telegram(file, caption)
         
-        # Удаляем предыдущее сообщение с аватаром из Telegram
-        if u.avatar_message_id:
-            try:
-                await delete_telegram_message(u.avatar_message_id)
-            except Exception as del_err:
-                print(f"[AVATAR-DEL-OLD-WARN] {del_err}")
-                
-        u.avatar_path = file_id
-        u.avatar_message_id = int(msg_id) if msg_id else None
-        
-        db.commit()
-        
+        # Если пользователь реальный из базы
+        if u.id != -1:
+            db_user = db.get(User, u.id)
+            if db_user:
+                if db_user.avatar_message_id:
+                    try:
+                        await delete_telegram_message(db_user.avatar_message_id)
+                    except Exception:
+                        pass
+                db_user.avatar_path = file_id
+                db_user.avatar_message_id = int(msg_id) if msg_id else None
+                db.commit()
+                db.refresh(db_user)
+                u = db_user
+        else:
+            # Для виртуального админа id: -1
+            u.avatar_path = file_id
+            u.avatar_message_id = int(msg_id) if msg_id else None
+
         return fetch_users_with_stats(db, [u])[0]
     except HTTPException:
         raise
