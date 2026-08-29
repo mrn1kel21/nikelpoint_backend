@@ -1,83 +1,186 @@
+# ================================================================================
+# FILE: app/routers/pvz.py
+# ================================================================================
+
 import json
 import asyncio
 from datetime import datetime, timezone, timedelta
 from fastapi import APIRouter, Depends, HTTPException, Request, BackgroundTasks
 from fastapi.responses import StreamingResponse
-from sqlalchemy import select
+from sqlalchemy import select, and_
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db, save_obj, get_or_404
-from app.core.security import get_current_user, get_manager_user, now_utc
+from app.core.security import get_current_user, get_manager_user, now_utc, ensure_utc
 from app.models.pvz import PVZ
 from app.models.shift import Shift
-from app.models.common import Notification
+from app.models.common import Notification, StoredFile
 from app.models.user import User
 from app.schemas.pvz import PVZOut, CreatePVZRequest, UpdatePVZRequest, ResolveAccessRequest
 from app.services.push import add_notification
+from app.services.websocket import broadcast_data_update, broadcast_pvz_shift_status
 
 router = APIRouter(tags=["PVZ"])
 
+
+def get_client_ip(req: Request) -> str:
+    """Извлекает реальный IP клиента с учетом заголовков обратного прокси."""
+    forwarded = req.headers.get("x-forwarded-for")
+    if forwarded:
+        return forwarded.split(",")[0].strip()
+    real_ip = req.headers.get("x-real-ip")
+    if real_ip:
+        return real_ip.strip()
+    return req.client.host if req.client else "127.0.0.1"
+
+
 @router.get("/pvz", response_model=list[PVZOut])
-def get_pvz_list(db: Session = Depends(get_db), u = Depends(get_current_user)):
+def get_pvz_list(db: Session = Depends(get_db), u: User = Depends(get_current_user)):
+    """Получение списка активных ПВЗ с учетом роли, назначений и временного доступа."""
     stmt = select(PVZ).where(PVZ.is_active == True)
+
     if u.role == "manager":
         stmt = stmt.where(PVZ.manager_user_id == u.id)
     elif u.role not in ("owner", "admin"):
-        if not u.assigned_pvz_ids: return []
-        stmt = stmt.where(PVZ.id.in_(u.assigned_pvz_ids))
+        allowed_ids = set(u.assigned_pvz_ids or [])
+        
+        # Если у сотрудника есть активный временный доступ (12 часов) к ПВЗ
+        if u.selected_pvz_id and u.selected_pvz_expires_at:
+            if now_utc() <= ensure_utc(u.selected_pvz_expires_at):
+                allowed_ids.add(u.selected_pvz_id)
+
+        if not allowed_ids:
+            return []
+        stmt = stmt.where(PVZ.id.in_(list(allowed_ids)))
+
     return db.scalars(stmt).all()
 
+
 @router.post("/pvz", response_model=PVZOut)
-def create_pvz(data: CreatePVZRequest, db: Session = Depends(get_db), u = Depends(get_manager_user)):
-    return save_obj(db, PVZ(**data.model_dump()))
+def create_pvz(data: CreatePVZRequest, db: Session = Depends(get_db), u: User = Depends(get_manager_user)):
+    """Создание нового ПВЗ."""
+    pvz = save_obj(db, PVZ(**data.model_dump()))
+    broadcast_data_update("pvz_updated")
+    return pvz
+
 
 @router.put("/pvz/{pvz_id}", response_model=PVZOut)
-def update_pvz(pvz_id: int, data: UpdatePVZRequest, db: Session = Depends(get_db), u = Depends(get_manager_user)):
+def update_pvz(pvz_id: int, data: UpdatePVZRequest, db: Session = Depends(get_db), u: User = Depends(get_manager_user)):
+    """Обновление параметров ПВЗ."""
     p = get_or_404(db, PVZ, pvz_id)
-    if u.role == "manager" and p.manager_user_id != u.id: raise HTTPException(403, "Чужой ПВЗ")
-    for k, v in data.model_dump(exclude_unset=True).items(): setattr(p, k, v)
-    return save_obj(db, p)
+    if u.role == "manager" and p.manager_user_id != u.id:
+        raise HTTPException(403, "У вас нет прав на управление данным ПВЗ")
+
+    for k, v in data.model_dump(exclude_unset=True).items():
+        setattr(p, k, v)
+
+    saved = save_obj(db, p)
+    broadcast_data_update("pvz_updated")
+    return saved
+
 
 @router.delete("/pvz/{pvz_id}")
-def delete_pvz(pvz_id: int, db: Session = Depends(get_db), u = Depends(get_manager_user)):
+def delete_pvz(pvz_id: int, db: Session = Depends(get_db), u: User = Depends(get_manager_user)):
+    """Мягкое отключение ПВЗ."""
     p = get_or_404(db, PVZ, pvz_id)
-    if u.role == "manager" and p.manager_user_id != u.id: raise HTTPException(403, "Чужой ПВЗ")
+    if u.role == "manager" and p.manager_user_id != u.id:
+        raise HTTPException(403, "У вас нет прав на управление данным ПВЗ")
+
     p.is_active = False
     db.commit()
+    broadcast_data_update("pvz_updated")
     return {"status": "deleted"}
 
+
 @router.post("/pvz/ip-login/{pvz_id}")
-def pvz_ip_login(pvz_id: int, req: Request, bg_tasks: BackgroundTasks, db: Session = Depends(get_db)):
+def pvz_ip_login(
+    pvz_id: int,
+    req: Request,
+    bg_tasks: BackgroundTasks,
+    u: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """Вход на ПВЗ по разрешенному IP-адресу."""
     p = get_or_404(db, PVZ, pvz_id)
-    ip = req.client.host
-    if ip not in [i.strip() for i in (p.allowed_ips or "").split(",")]: raise HTTPException(403, "IP не разрешён")
-    if p.manager_user_id: 
-        add_notification(db, bg_tasks, p.manager_user_id, "Новый вход в ПВЗ", f"Зафиксирован вход с IP {ip} на пункте «{p.name}».", "info")
+    ip = get_client_ip(req)
+    
+    allowed_ips = [i.strip() for i in (p.allowed_ips or "").split(",") if i.strip()]
+    if not allowed_ips or ip not in allowed_ips:
+        raise HTTPException(403, f"IP-адрес {ip} не входит в список доверенных для «{p.name}»")
+
+    # Устанавливаем доступ на 12 часов и синхронизируем часовой пояс
+    u.selected_pvz_id = p.id
+    u.selected_pvz_expires_at = now_utc() + timedelta(hours=12)
+    if p.timezone:
+        u.timezone = p.timezone
+
+    if p.manager_user_id and p.manager_user_id != u.id:
+        add_notification(
+            db, bg_tasks, p.manager_user_id, "Вход в ПВЗ по IP",
+            f"Сотрудник {u.full_name or u.login} вошел с доверенного IP {ip} на пункте «{p.name}».",
+            "info"
+        )
+        
     db.commit()
+    broadcast_data_update("pvz_updated")
     return {"success": True, "ip": ip, "pvz_id": p.id}
 
+
 @router.post("/pvz/request-access/{pvz_id}")
-def request_pvz_access(pvz_id: int, bg_tasks: BackgroundTasks, u: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def request_pvz_access(
+    pvz_id: int,
+    bg_tasks: BackgroundTasks,
+    u: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """Запрос сотрудника на доступ к ПВЗ при отсутствии сети."""
     p = get_or_404(db, PVZ, pvz_id)
-    if not p.manager_user_id: raise HTTPException(400, "У данного ПВЗ нет руководителя")
-    
+    if not p.manager_user_id:
+        raise HTTPException(400, "У данного ПВЗ не назначен руководитель")
+
     n = add_notification(
-        db, bg_tasks, p.manager_user_id, "Запрос доступа к ПВЗ", 
-        f"Сотрудник {u.full_name or u.login} запрашивает доступ к пункту «{p.name}».", 
+        db, bg_tasks, p.manager_user_id, "Запрос доступа к ПВЗ",
+        f"Сотрудник {u.full_name or u.login} запрашивает доступ к пункту «{p.name}».",
         "access_request", requester_id=u.id, pvz_id=p.id, status="pending"
     )
     return {"notification_id": n.id, "status": "pending"}
 
+
 @router.get("/pvz/request-access/{pvz_id}/status")
 def get_pvz_access_status(pvz_id: int, u: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    n = db.scalar(select(Notification).where(Notification.requester_id == u.id, Notification.pvz_id == pvz_id, Notification.type == "access_request").order_by(Notification.created_at.desc()))
-    return {"status": n.status or "pending"} if n else {"status": "none"}
+    """Проверка текущего статуса запроса доступа с учетом 12-часового срока действия."""
+    n = db.scalar(
+        select(Notification)
+        .where(
+            Notification.requester_id == u.id,
+            Notification.pvz_id == pvz_id,
+            Notification.type == "access_request"
+        )
+        .order_by(Notification.created_at.desc())
+    )
+    if not n:
+        return {"status": "none"}
+
+    # Если доступ был одобрен, проверяем, активен ли он сейчас
+    if n.status == "approved":
+        if u.selected_pvz_id == pvz_id and u.selected_pvz_expires_at:
+            if now_utc() <= ensure_utc(u.selected_pvz_expires_at):
+                return {"status": "approved"}
+        return {"status": "none"}
+
+    return {"status": n.status or "pending"}
+
 
 @router.get("/pvz/{pvz_id}/events")
-async def get_pvz_events(pvz_id: int, request: Request, db: Session = Depends(get_db)):
-    """Эндпоинт реального времени (SSE) и списка событий ПВЗ для экрана PvzScreen."""
+async def get_pvz_events(
+    pvz_id: int,
+    request: Request,
+    db: Session = Depends(get_db),
+    u: User = Depends(get_current_user)
+):
+    """Эндпоинт реального времени (SSE), последних событий и статуса аудита/инвентаризации."""
     p = get_or_404(db, PVZ, pvz_id)
-    
+
     accept = request.headers.get("accept", "")
     if "text/event-stream" in accept:
         async def event_generator():
@@ -93,9 +196,44 @@ async def get_pvz_events(pvz_id: int, request: Request, db: Session = Depends(ge
 
         return StreamingResponse(event_generator(), media_type="text/event-stream")
 
-    shifts = db.scalars(select(Shift).where(Shift.pvz_id == pvz_id).order_by(Shift.start_time.desc()).limit(10)).all()
-    notifications = db.scalars(select(Notification).where(Notification.pvz_id == pvz_id).order_by(Notification.created_at.desc()).limit(10)).all()
-    
+    # Проверяем, сданы ли аудит и инвентаризация в текущем месяце для этого ПВЗ
+    now = datetime.now(timezone.utc)
+    start_of_month = datetime(now.year, now.month, 1, tzinfo=timezone.utc)
+
+    has_audit = bool(
+        db.scalar(
+            select(StoredFile.id).where(
+                StoredFile.pvz_id == pvz_id,
+                StoredFile.report_type == "audit",
+                StoredFile.created_at >= start_of_month
+            ).limit(1)
+        )
+    )
+
+    has_inventory = bool(
+        db.scalar(
+            select(StoredFile.id).where(
+                StoredFile.pvz_id == pvz_id,
+                StoredFile.report_type == "inventory",
+                StoredFile.created_at >= start_of_month
+            ).limit(1)
+        )
+    )
+
+    shifts = db.scalars(
+        select(Shift)
+        .where(Shift.pvz_id == pvz_id)
+        .order_by(Shift.start_time.desc())
+        .limit(10)
+    ).all()
+
+    notifications = db.scalars(
+        select(Notification)
+        .where(Notification.pvz_id == pvz_id)
+        .order_by(Notification.created_at.desc())
+        .limit(10)
+    ).all()
+
     events_list = []
     for s in shifts:
         events_list.append({
@@ -105,41 +243,61 @@ async def get_pvz_events(pvz_id: int, request: Request, db: Session = Depends(ge
             "text": f"{s.user_full_name}: {s.shift_role or 'Сотрудник'}",
             "created_at": s.start_time.isoformat() if s.start_time else None
         })
-    for n in notifications:
+    for notif in notifications:
         events_list.append({
-            "id": f"notif-{n.id}",
-            "type": n.type,
-            "title": n.title,
-            "text": n.text,
-            "created_at": n.created_at.isoformat() if n.created_at else None
+            "id": f"notif-{notif.id}",
+            "type": notif.type,
+            "title": notif.title,
+            "text": notif.text,
+            "created_at": notif.created_at.isoformat() if notif.created_at else None
         })
-        
+
     events_list.sort(key=lambda x: x.get("created_at") or "", reverse=True)
-    return {"pvz_id": pvz_id, "has_active_shift": p.has_active_shift, "events": events_list}
+
+    return {
+        "pvz_id": pvz_id,
+        "has_active_shift": p.has_active_shift,
+        "audit": not has_audit,          # True = аудит еще НЕ сдан в этом месяце (горит бейдж)
+        "inventory": not has_inventory,  # True = инвентаризация еще НЕ сдана (горит бейдж)
+        "events": events_list
+    }
+
 
 @router.post("/notifications/{n_id}/resolve")
-def resolve_access(n_id: int, data: ResolveAccessRequest, bg_tasks: BackgroundTasks, u: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def resolve_access(
+    n_id: int,
+    data: ResolveAccessRequest,
+    bg_tasks: BackgroundTasks,
+    u: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """Одобрение или отклонение руководителем запроса доступа к ПВЗ."""
     n = get_or_404(db, Notification, n_id)
-    if n.user_id != u.id: raise HTTPException(403)
-    if data.status not in {"approved", "rejected"}: raise HTTPException(400, "Invalid")
-    
+    if n.user_id != u.id:
+        raise HTTPException(403, "У вас нет прав на обработку этого уведомления")
+    if data.status not in {"approved", "rejected"}:
+        raise HTTPException(400, "Некорректный статус решения")
+
     n.status, n.read = data.status, True
-    
+
     if n.type == "access_request" and n.requester_id and n.pvz_id:
         pvz_obj = db.get(PVZ, n.pvz_id)
         p_name = pvz_obj.name if pvz_obj else "ПВЗ"
         is_approved = data.status == "approved"
-        
+
         add_notification(
-            db, bg_tasks, n.requester_id, "Доступ предоставлен" if is_approved else "Доступ отклонен", 
-            f"Ваш запрос на доступ к ПВЗ «{p_name}» был {'одобрен' if is_approved else 'отклонен руководством'}.", 
+            db, bg_tasks, n.requester_id,
+            "Доступ предоставлен" if is_approved else "Доступ отклонен",
+            f"Ваш запрос на доступ к ПВЗ «{p_name}» был {'одобрен' if is_approved else 'отклонен руководством'}.",
             "success" if is_approved else "error"
         )
-        
+
         if is_approved and (req_u := db.get(User, n.requester_id)):
-            req_u.selected_pvz_id, req_u.selected_pvz_expires_at = n.pvz_id, now_utc() + timedelta(hours=12)
+            req_u.selected_pvz_id = n.pvz_id
+            req_u.selected_pvz_expires_at = now_utc() + timedelta(hours=12)
             if pvz_obj and pvz_obj.timezone:
                 req_u.timezone = pvz_obj.timezone
-            
+
     db.commit()
+    broadcast_data_update("pvz_updated")
     return {"status": "ok"}
