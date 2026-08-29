@@ -97,9 +97,9 @@ async def upload_to_telegram(file: UploadFile, caption: str | None = None) -> st
             
         return file_id
 
-async def upload_avatar_to_telegram(file: UploadFile, caption: str) -> tuple[str, int]:
+async def upload_avatar_to_telegram(file: UploadFile, caption: str) -> tuple[str | None, int | None]:
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_STORAGE_CHAT_ID:
-        raise HTTPException(500, "Хранилище Telegram не настроено")
+        return None, None
         
     await file.seek(0)
     content = await file.read()
@@ -107,35 +107,24 @@ async def upload_avatar_to_telegram(file: UploadFile, caption: str) -> tuple[str
     content_type = file.content_type or "image/webp"
 
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendDocument"
-    async with httpx.AsyncClient(timeout=30.0) as client:
+    async with httpx.AsyncClient(timeout=15.0) as client:
         data = {'chat_id': TELEGRAM_STORAGE_CHAT_ID, 'caption': caption}
         res = await client.post(url, data=data, files={'document': (filename, content, content_type)})
         if not res.is_success:
-            raise HTTPException(500, f"Telegram API error: {res.status_code} - {res.text}")
+            return None, None
             
         result = res.json()
         if not result.get("ok"): 
-            raise HTTPException(500, "Ошибка загрузки аватарки в Telegram")
+            return None, None
+            
         msg = result.get('result', {})
-        
         file_id = None
         if isinstance(msg.get('document'), dict):
             file_id = msg['document'].get('file_id')
         elif isinstance(msg.get('photo'), list) and len(msg['photo']) > 0:
             file_id = msg['photo'][-1].get('file_id')
-            
-        if not file_id:
-            raise HTTPException(500, "Telegram API не вернул file_id документа")
 
         msg_id = msg.get('message_id', 0)
-            
-        try:
-            UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
-            safe_name = re.sub(r"[^a-zA-Z0-9_\-.]", "_", file_id)
-            (UPLOAD_DIR / safe_name).write_bytes(content)
-        except Exception as e:
-            print(f"[CACHE-AVATAR-ERROR] {e}")
-
         return file_id, msg_id
 
 async def delete_telegram_message(message_id: int):

@@ -1,5 +1,5 @@
 from datetime import datetime, timezone
-from sqlalchemy import String, Text, Integer, BigInteger, ForeignKey, DateTime, Boolean
+from sqlalchemy import String, Text, Integer, BigInteger, ForeignKey, DateTime, Boolean, LargeBinary
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.orm import Mapped, mapped_column
 from app.core.database import Base
@@ -40,7 +40,12 @@ class User(Base):
     inn_path: Mapped[str | None] = mapped_column(Text)
     snils_path: Mapped[str | None] = mapped_column(Text)
     
-    # Хранение ID файла и ID сообщения в Telegram
+    # Хранение бинарных данных аватарки прямо в БД + метаданные
+    avatar_data: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    avatar_mime: Mapped[str | None] = mapped_column(String(64), default="image/webp", nullable=True)
+    avatar_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    
+    # Хранение ID файла и ID сообщения в Telegram (резервный бэкап)
     avatar_path: Mapped[str | None] = mapped_column(Text, nullable=True)
     avatar_message_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     

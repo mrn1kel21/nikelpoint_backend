@@ -1,8 +1,9 @@
+import os
 import re
 import traceback
 from typing import Literal, List
 from datetime import timedelta
-from fastapi import APIRouter, Depends, HTTPException, File, UploadFile, BackgroundTasks
+from fastapi import APIRouter, Depends, HTTPException, File, UploadFile, BackgroundTasks, Response
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
@@ -60,12 +61,22 @@ def fetch_users_with_stats(db: Session, users: List[User]) -> List[UserOut]:
         )
         prizes_map.setdefault(p.user_id, []).append(p_out)
     
+    backend_base = os.getenv("BACKEND_URL", "https://api.mrnikel.ru").rstrip("/")
     out_list = []
+
     for u in users:
         dump = {c.name: getattr(u, c.name, None) for c in User.__table__.columns}
         
         raw_assigned = u.assigned_pvz_ids
         clean_assigned = list(raw_assigned) if raw_assigned else []
+
+        # Формируем ссылку на аватарку из БД
+        avatar_url_val = None
+        if u.avatar_data is not None:
+            v_param = int(u.avatar_updated_at.timestamp()) if u.avatar_updated_at else u.id
+            avatar_url_val = f"{backend_base}/users/{u.id}/avatar?v={v_param}"
+        elif u.avatar_path:
+            avatar_url_val = file_url(u.avatar_path)
 
         dump.update({
             "id": u.id if u.id is not None else -1,
@@ -80,7 +91,7 @@ def fetch_users_with_stats(db: Session, users: List[User]) -> List[UserOut]:
             "registration_url": file_url(u.registration_path),
             "inn_url": file_url(u.inn_path),
             "snils_url": file_url(u.snils_path),
-            "avatar_url": file_url(u.avatar_path),
+            "avatar_url": avatar_url_val,
             "avatar_path": u.avatar_path,
             "main_shifts_count": main_counts.get(u.id, 0),
             "additional_shifts_count": add_counts.get(u.id, 0),
@@ -119,6 +130,22 @@ def _assign_emp_logic(data: AssignEmployeeRequest, db: Session, bg_tasks: Backgr
     db.commit()
     return {"status": "success"}
 
+@router.get("/users/{user_id}/avatar")
+def get_user_avatar(user_id: int, db: Session = Depends(get_db)):
+    """Публичная быстрая отдача аватарки напрямую из базы данных."""
+    user = db.get(User, user_id)
+    if not user or not user.avatar_data:
+        raise HTTPException(status_code=404, detail="Аватар не найден")
+
+    media_type = user.avatar_mime or "image/webp"
+    return Response(
+        content=user.avatar_data,
+        media_type=media_type,
+        headers={
+            "Cache-Control": "public, max-age=86400, stale-while-revalidate=3600",
+        }
+    )
+
 @router.get("/auth/me", response_model=UserOut)
 def auth_me(u: User = Depends(get_current_user), db: Session = Depends(get_db)):
     return fetch_users_with_stats(db, [u])[0]
@@ -137,27 +164,49 @@ async def upload_avatar(
 ):
     try:
         await validate_file(file)
-        caption = f"👤 Аватар пользователя\n🆔 ID: {u.id}\n📋 ФИО: {u.full_name or u.login}"
-        file_id, msg_id = await upload_avatar_to_telegram(file, caption)
         
-        # Если пользователь реальный из базы
+        # 1. Считываем бинарные данные файла в память
+        await file.seek(0)
+        file_bytes = await file.read()
+        mime_type = file.content_type or "image/webp"
+
+        # 2. Загружаем аватарку в Telegram как бэкап (безопасно, не блокируя работу при сбоях)
+        tg_file_id = None
+        tg_msg_id = None
+        try:
+            await file.seek(0)
+            caption = f"👤 Аватар пользователя\n🆔 ID: {u.id}\n📋 ФИО: {u.full_name or u.login}"
+            tg_file_id, tg_msg_id = await upload_avatar_to_telegram(file, caption)
+        except Exception as tg_err:
+            print(f"[TG-AVATAR-BACKUP-WARN] Не удалось отправить аватар в Telegram: {tg_err}")
+
+        # 3. Сохраняем изображение в базу данных
         if u.id != -1:
             db_user = db.get(User, u.id)
             if db_user:
+                # Удаляем старое сообщение в Telegram, если оно было
                 if db_user.avatar_message_id:
                     try:
                         await delete_telegram_message(db_user.avatar_message_id)
                     except Exception:
                         pass
-                db_user.avatar_path = file_id
-                db_user.avatar_message_id = int(msg_id) if msg_id else None
+
+                db_user.avatar_data = file_bytes
+                db_user.avatar_mime = mime_type
+                db_user.avatar_updated_at = now_utc()
+                db_user.avatar_path = tg_file_id
+                db_user.avatar_message_id = int(tg_msg_id) if tg_msg_id else None
+
                 db.commit()
                 db.refresh(db_user)
                 u = db_user
         else:
             # Для виртуального админа id: -1
-            u.avatar_path = file_id
-            u.avatar_message_id = int(msg_id) if msg_id else None
+            u.avatar_data = file_bytes
+            u.avatar_mime = mime_type
+            u.avatar_updated_at = now_utc()
+            u.avatar_path = tg_file_id
+            u.avatar_message_id = int(tg_msg_id) if tg_msg_id else None
 
         return fetch_users_with_stats(db, [u])[0]
     except HTTPException:
@@ -185,9 +234,25 @@ async def delete_avatar(u: User = Depends(get_current_user), db: Session = Depen
                 except Exception:
                     pass
                     
-        u.avatar_path = None
-        u.avatar_message_id = None
-        db.commit()
+        # Полная очистка аватарки в БД
+        if u.id != -1:
+            db_user = db.get(User, u.id)
+            if db_user:
+                db_user.avatar_data = None
+                db_user.avatar_mime = None
+                db_user.avatar_updated_at = None
+                db_user.avatar_path = None
+                db_user.avatar_message_id = None
+                db.commit()
+                db.refresh(db_user)
+                u = db_user
+        else:
+            u.avatar_data = None
+            u.avatar_mime = None
+            u.avatar_updated_at = None
+            u.avatar_path = None
+            u.avatar_message_id = None
+
         return fetch_users_with_stats(db, [u])[0]
     except HTTPException:
         raise

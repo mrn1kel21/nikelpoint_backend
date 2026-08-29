@@ -34,6 +34,9 @@ def get_or_404(db: Session, model: Any, obj_id: int, msg: str = "Объект н
 def check_and_add_application_columns():
     """Авто-миграция: гарантированно и изолированно добавляет отсутствующие столбцы в PostgreSQL при запуске."""
     statements = [
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_data BYTEA",
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_mime VARCHAR(64) DEFAULT 'image/webp'",
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_updated_at TIMESTAMP WITH TIME ZONE",
         "ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_path TEXT",
         "ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_message_id BIGINT",
         "ALTER TABLE users ADD COLUMN IF NOT EXISTS vk_id VARCHAR(64)",
