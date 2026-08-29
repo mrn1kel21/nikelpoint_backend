@@ -18,7 +18,7 @@ from app.schemas.user import (
 from app.schemas.pvz import UpdateSelectedPvz, AssignEmployeeRequest
 from app.services.telegram import upload_avatar_to_telegram, delete_telegram_message, file_url
 from app.services.push import add_notification
-from app.core.config import validate_file
+from app.core.config import validate_file, UPLOAD_DIR
 
 router = APIRouter(tags=["Users"])
 
@@ -41,7 +41,6 @@ def fetch_users_with_stats(db: Session, users: List[User]) -> List[UserOut]:
     
     active_shift_user_ids = set(db.scalars(select(Shift.user_id).where(Shift.user_id.in_(user_ids), Shift.status == "active")).all())
 
-    # ВКЛЮЧАЕМ ВСЕ ПРЕМИИ В СТАТИСТИКУ
     prizes = db.scalars(
         select(SeasonalPrize).where(
             SeasonalPrize.user_id.in_(user_ids)
@@ -67,7 +66,8 @@ def fetch_users_with_stats(db: Session, users: List[User]) -> List[UserOut]:
             "additional_shifts_count": add_counts.get(u.id, 0),
             "has_active_shift": u.id in active_shift_user_ids,
             "has_pin_code": bool(u.pin_code_hash),
-            "seasonal_prizes": prizes_map.get(u.id, [])
+            "seasonal_prizes": prizes_map.get(u.id, []),
+            "assigned_pvz_ids": u.assigned_pvz_ids if u.assigned_pvz_ids is not None else []
         })
         out_list.append(UserOut(**dump))
     return out_list
@@ -109,45 +109,64 @@ def update_profile(data: UpdateProfileRequest, u: User = Depends(get_current_use
     return fetch_users_with_stats(db, [u])[0]
 
 @router.post("/auth/avatar", response_model=UserOut)
-async def upload_avatar(file: UploadFile = File(...), u: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    await validate_file(file)
-    caption = f"👤 Аватар пользователя\n🆔 ID: {u.id}\n📋 ФИО: {u.full_name or u.login}"
-    file_id, msg_id = await upload_avatar_to_telegram(file, caption)
-    
-    if u.avatar_message_id: 
-        try:
-            await delete_telegram_message(u.avatar_message_id)
-        except Exception:
-            pass
-            
-    u.avatar_path = file_id
-    u.avatar_message_id = msg_id
-    db.commit()
-    db.refresh(u)
-    return fetch_users_with_stats(db, [u])[0]
+async def upload_avatar(
+    file: UploadFile = File(...), 
+    u: User = Depends(get_current_user), 
+    db: Session = Depends(get_db)
+):
+    try:
+        await validate_file(file)
+        caption = f"👤 Аватар пользователя\n🆔 ID: {u.id}\n📋 ФИО: {u.full_name or u.login}"
+        file_id, msg_id = await upload_avatar_to_telegram(file, caption)
+        
+        if u.avatar_message_id:
+            try:
+                await delete_telegram_message(u.avatar_message_id)
+            except Exception as del_err:
+                print(f"[AVATAR-DEL-WARN] {del_err}")
+                
+        u.avatar_path = file_id
+        u.avatar_message_id = msg_id
+        db.commit()
+        db.refresh(u)
+        
+        return fetch_users_with_stats(db, [u])[0]
+    except HTTPException:
+        raise
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        db.rollback()
+        raise HTTPException(status_code=500, detail=f"Ошибка сохранения аватара: {str(e)}")
 
 @router.delete("/auth/avatar", response_model=UserOut)
 async def delete_avatar(u: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    if u.avatar_message_id: 
-        try:
-            await delete_telegram_message(u.avatar_message_id)
-        except Exception:
-            pass
-            
-    if u.avatar_path:
-        safe_name = re.sub(r"[^a-zA-Z0-9_\-.]", "_", u.avatar_path)
-        cached_file = UPLOAD_DIR / safe_name
-        if cached_file.exists():
+    try:
+        if u.avatar_message_id:
             try:
-                cached_file.unlink()
+                await delete_telegram_message(u.avatar_message_id)
             except Exception:
                 pass
                 
-    u.avatar_path = None
-    u.avatar_message_id = None
-    db.commit()
-    db.refresh(u)
-    return fetch_users_with_stats(db, [u])[0]
+        if u.avatar_path:
+            safe_name = re.sub(r"[^a-zA-Z0-9_\-.]", "_", u.avatar_path)
+            cached_file = UPLOAD_DIR / safe_name
+            if cached_file.exists():
+                try:
+                    cached_file.unlink()
+                except Exception:
+                    pass
+                    
+        u.avatar_path = None
+        u.avatar_message_id = None
+        db.commit()
+        db.refresh(u)
+        return fetch_users_with_stats(db, [u])[0]
+    except HTTPException:
+        raise
+    except Exception as e:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=f"Ошибка удаления аватара: {str(e)}")
 
 @router.put("/users/me/selected-pvz", response_model=UserOut)
 def update_selected_pvz(req: UpdateSelectedPvz, u: User = Depends(get_current_user), db: Session = Depends(get_db)):

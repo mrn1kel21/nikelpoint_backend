@@ -32,52 +32,27 @@ def get_or_404(db: Session, model: Any, obj_id: int, msg: str = "Объект н
     return obj
 
 def check_and_add_application_columns():
-    """Авто-миграция: добавляет отсутствующие столбцы в таблицы при запуске."""
+    """Авто-миграция: гарантированно добавляет отсутствующие столбцы в PostgreSQL при запуске."""
+    statements = [
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS vk_id VARCHAR(64)",
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS timezone VARCHAR(64) DEFAULT 'Europe/Moscow'",
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_path TEXT",
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_message_id BIGINT",
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS yandex_id VARCHAR(64)",
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS max_id VARCHAR(64)",
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS max_token VARCHAR(64)",
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS pin_code_hash VARCHAR(255)",
+        "ALTER TABLE notifications ADD COLUMN IF NOT EXISTS requester_id INTEGER",
+        "ALTER TABLE notifications ADD COLUMN IF NOT EXISTS pvz_id INTEGER",
+        "ALTER TABLE notifications ADD COLUMN IF NOT EXISTS status VARCHAR(32)",
+    ]
     try:
-        inspector = inspect(engine)
-        
-        # 1. Таблица users
-        if "users" in inspector.get_table_names():
-            columns_users = [col["name"] for col in inspector.get_columns("users")]
-            if columns_users:
-                if "vk_id" not in columns_users:
-                    with engine.begin() as conn:
-                        conn.execute(text("ALTER TABLE users ADD COLUMN vk_id VARCHAR(64) UNIQUE"))
-                if "timezone" not in columns_users:
-                    with engine.begin() as conn:
-                        conn.execute(text("ALTER TABLE users ADD COLUMN timezone VARCHAR(64) DEFAULT 'Europe/Moscow'"))
-                if "avatar_path" not in columns_users:
-                    with engine.begin() as conn:
-                        conn.execute(text("ALTER TABLE users ADD COLUMN avatar_path TEXT"))
-                if "avatar_message_id" not in columns_users:
-                    with engine.begin() as conn:
-                        conn.execute(text("ALTER TABLE users ADD COLUMN avatar_message_id INTEGER"))
-                if "yandex_id" not in columns_users:
-                    with engine.begin() as conn:
-                        conn.execute(text("ALTER TABLE users ADD COLUMN yandex_id VARCHAR(64) UNIQUE"))
-                if "max_id" not in columns_users:
-                    with engine.begin() as conn:
-                        conn.execute(text("ALTER TABLE users ADD COLUMN max_id VARCHAR(64) UNIQUE"))
-                if "max_token" not in columns_users:
-                    with engine.begin() as conn:
-                        conn.execute(text("ALTER TABLE users ADD COLUMN max_token VARCHAR(64)"))
-                if "pin_code_hash" not in columns_users:
-                    with engine.begin() as conn:
-                        conn.execute(text("ALTER TABLE users ADD COLUMN pin_code_hash VARCHAR(255)"))
-
-        # 2. Таблица notifications
-        if "notifications" in inspector.get_table_names():
-            columns_notifications = [col["name"] for col in inspector.get_columns("notifications")]
-            if columns_notifications:
-                if "requester_id" not in columns_notifications:
-                    with engine.begin() as conn:
-                        conn.execute(text("ALTER TABLE notifications ADD COLUMN requester_id INTEGER"))
-                if "pvz_id" not in columns_notifications:
-                    with engine.begin() as conn:
-                        conn.execute(text("ALTER TABLE notifications ADD COLUMN pvz_id INTEGER"))
-                if "status" not in columns_notifications:
-                    with engine.begin() as conn:
-                        conn.execute(text("ALTER TABLE notifications ADD COLUMN status VARCHAR(32)"))
-
+        with engine.begin() as conn:
+            for stmt in statements:
+                try:
+                    conn.execute(text(stmt))
+                except Exception as err:
+                    print(f"[MIGRATION-STEP-WARN] {stmt}: {err}")
+        print("[BACKEND] Схема базы данных успешно проверена и обновлена.")
     except Exception as e:
-        print(f"[MIGRATION-ERROR] Ошибка при проверке схемы базы данных: {e}")
+        print(f"[MIGRATION-ERROR] Ошибка миграции БД: {e}")

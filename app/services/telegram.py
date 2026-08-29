@@ -88,7 +88,6 @@ async def upload_to_telegram(file: UploadFile, caption: str | None = None) -> st
             raise HTTPException(500, "Ошибка загрузки файла в Telegram")
         file_id = result['result']['document']['file_id']
         
-        # Кэшируем локально
         try:
             safe_name = re.sub(r"[^a-zA-Z0-9_\-.]", "_", file_id)
             (UPLOAD_DIR / safe_name).write_bytes(content)
@@ -113,21 +112,27 @@ async def upload_avatar_to_telegram(file: UploadFile, caption: str) -> tuple[str
         res.raise_for_status()
         result = res.json()
         if not result.get("ok"): 
-            raise HTTPException(500, "Ошибка загрузки аватарки")
-        msg = result['result']
+            raise HTTPException(500, "Ошибка загрузки аватарки в Telegram")
+        msg = result.get('result', {})
         
-        file_id = msg.get('document', {}).get('file_id') or (msg.get('photo', [{}])[-1].get('file_id') if msg.get('photo') else None)
-        if not file_id:
-            raise HTTPException(500, "Telegram API не вернул file_id")
+        file_id = None
+        if isinstance(msg.get('document'), dict):
+            file_id = msg['document'].get('file_id')
+        elif isinstance(msg.get('photo'), list) and len(msg['photo']) > 0:
+            file_id = msg['photo'][-1].get('file_id')
             
-        # Сразу сохраняем аватарку в локальный кэш сервера
+        if not file_id:
+            raise HTTPException(500, "Telegram API не вернул file_id документа")
+
+        msg_id = msg.get('message_id', 0)
+            
         try:
             safe_name = re.sub(r"[^a-zA-Z0-9_\-.]", "_", file_id)
             (UPLOAD_DIR / safe_name).write_bytes(content)
         except Exception as e:
             print(f"[CACHE-AVATAR-ERROR] {e}")
 
-        return file_id, msg['message_id']
+        return file_id, msg_id
 
 async def delete_telegram_message(message_id: int):
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_STORAGE_CHAT_ID or not message_id:
