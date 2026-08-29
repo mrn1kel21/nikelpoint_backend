@@ -1,3 +1,7 @@
+# ================================================================================
+# FILE: app/routers/shifts.py
+# ================================================================================
+
 import os
 from datetime import datetime, timezone
 from typing import Literal
@@ -24,7 +28,7 @@ def get_unified_shifts(
     scope: Literal["my", "managed", "all"] = "my",
     sort_by: str = "created_at",
     order: Literal["asc", "desc"] = "desc",
-    month: str | None = Query(None),  # 👈 Добавлена поддержка фильтрации по месяцу "YYYY-MM"
+    month: str | None = Query(None),
     u: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
@@ -150,29 +154,81 @@ def open_shift(data: ShiftOpenRequest, bg_tasks: BackgroundTasks, u: User = Depe
     p = get_or_404(db, PVZ, data.pvz_id)
     if db.scalar(select(Shift).where(Shift.user_id == u.id, Shift.status == "active")):
         raise HTTPException(400, "У вас уже есть активная смена")
-    s = Shift(user_id=u.id, user_full_name=u.full_name or u.login, pvz_id=p.id, pvz_name=p.name, shift_role=data.shift_role, start_time=now_utc(), box_count=data.box_count)
+    s = Shift(
+        user_id=u.id,
+        user_full_name=u.full_name or u.login,
+        pvz_id=p.id,
+        pvz_name=p.name,
+        shift_role=data.shift_role,
+        start_time=now_utc(),
+        box_count=data.box_count if data.shift_role != "additional_employee" else 0
+    )
     p.has_active_shift = True
     saved = save_obj(db, s)
     broadcast_pvz_shift_status(p.id, True)
     broadcast_data_update("leaderboard_updated")
+    broadcast_data_update("shifts_updated")
     return saved
 
 @router.post("/shift/close", response_model=ShiftOut)
-def close_shift(data: ShiftCloseRequest, bg_tasks: BackgroundTasks, u: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def close_shift(
+    data: ShiftCloseRequest,
+    bg_tasks: BackgroundTasks,
+    u: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """Штатное закрытие рабочей смены с сохранением всех метрик и расходников."""
     s = get_or_404(db, Shift, data.shift_id)
     if s.user_id != u.id or s.status == "closed":
         raise HTTPException(403, "Смена не найдена или уже закрыта")
-    s.end_time, s.status = now_utc(), "closed"
+
+    s.end_time = now_utc()
+    s.status = "closed"
+
+    # Расчет отработанных часов и дохода
     hours = max(0.0, (s.end_time - s.start_time).total_seconds() / 3600.0)
-    s.income = round(hours * get_rate_for_role(db, s.shift_role), 2)
+    rate = get_rate_for_role(db, s.shift_role)
+    s.income = round(hours * rate, 2)
+
+    # Сохраняем расходники, рейтинг и сменщика (для основного сотрудника)
+    if s.shift_role != "additional_employee":
+        s.rating = data.rating
+        s.pkg_mailka = max(0, int(data.pkg_mailka or 0))
+        s.pkg_medium = max(0, int(data.pkg_medium or 0))
+        s.pkg_large = max(0, int(data.pkg_large or 0))
+        s.tape = max(0, int(data.tape or 0))
+        s.re_16_25 = max(0, int(data.re_16_25 or 0))
+        s.re_25_40 = max(0, int(data.re_25_40 or 0))
+        s.re_30_40 = max(0, int(data.re_30_40 or 0))
+        s.re_50_60 = max(0, int(data.re_50_60 or 0))
+        s.re_70_80 = max(0, int(data.re_70_80 or 0))
+        s.next_staff_name = data.next_staff_name.strip() if data.next_staff_name else None
+        s.next_staff_phone = data.next_staff_phone.strip() if data.next_staff_phone else None
+
     saved = save_obj(db, s)
     
+    # Обновление статуса активности ПВЗ
     if p := db.get(PVZ, s.pvz_id):
-        other_active_exists = db.scalar(select(Shift.id).where(Shift.pvz_id == p.id, Shift.status == "active", Shift.id != s.id).limit(1))
+        other_active_exists = db.scalar(
+            select(Shift.id).where(
+                Shift.pvz_id == p.id,
+                Shift.status == "active",
+                Shift.id != s.id
+            ).limit(1)
+        )
         p.has_active_shift = bool(other_active_exists)
         broadcast_pvz_shift_status(p.id, p.has_active_shift)
         
+    # Уведомление сотрудника о завершении смены
+    add_notification(
+        db, bg_tasks, s.user_id,
+        "Смена закрыта",
+        f"Ваша смена на ПВЗ «{s.pvz_name}» успешно закрыта. Начислено: {s.income:,.2f} ₽".replace(",", " "),
+        "success"
+    )
+
     broadcast_data_update("leaderboard_updated")
+    broadcast_data_update("shifts_updated")
     return saved
 
 @router.post("/shift/force-close/{shift_id}", response_model=ShiftOut)
@@ -193,6 +249,7 @@ def force_close_shift(shift_id: int, bg_tasks: BackgroundTasks, u: User = Depend
     add_notification(db, bg_tasks, s.user_id, "Смена закрыта принудительно", f"Ваша смена на ПВЗ «{s.pvz_name}» была закрыта.", "error")
     saved = save_obj(db, s)
     broadcast_data_update("leaderboard_updated")
+    broadcast_data_update("shifts_updated")
     return saved
 
 @router.get("/shift/active")
@@ -226,7 +283,6 @@ def get_leaderboard(
 
     season_key = f"{cur_year}-Q{cur_quarter}-{role}"
 
-    # Добавлены поля avatar_data IS NOT NULL и avatar_updated_at
     query = text("""
         SELECT 
             u.id, 
@@ -248,7 +304,6 @@ def get_leaderboard(
     leaderboard_list = []
 
     for idx, row in enumerate(result):
-        # Формируем корректную ссылку на аватарку из БД
         avatar_url = None
         if getattr(row, "has_avatar", False):
             v_param = int(row.avatar_updated_at.timestamp()) if row.avatar_updated_at else row.id
@@ -308,6 +363,7 @@ def unified_manual_shift(
         "success"
     )
     broadcast_data_update("leaderboard_updated")
+    broadcast_data_update("shifts_updated")
     return s
 
 @router.delete("/shifts/{s_id}")
@@ -326,13 +382,13 @@ def unified_delete_shift(
     db.delete(s)
     db.commit()
     broadcast_data_update("leaderboard_updated")
+    broadcast_data_update("shifts_updated")
     return {"success": True}
 
 # --- СТАВКИ СМЕН ---
 
 @router.get("/shift/rates")
 def get_shift_rates(db: Session = Depends(get_db)):
-    """Публичный эндпоинт для получения ставок смен."""
     return {
         "main_employee": get_rate_for_role(db, "main_employee"),
         "additional_employee": get_rate_for_role(db, "additional_employee")
