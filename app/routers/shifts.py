@@ -32,25 +32,62 @@ def get_unified_shifts(
     u: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
+    """
+    Получение списка смен с учётом роли пользователя,
+    прикреплённых ПВЗ и фильтрации по периоду.
+    """
     if u.role == "admin" and scope == "my":
         scope = "all"
 
     reverse = (order == "desc")
 
-    if scope == "my":
-        shifts = db.scalars(select(Shift).where(Shift.user_id == u.id)).all()
-        fines = db.scalars(select(StandaloneFine).where(StandaloneFine.user_id == u.id)).all()
-        prizes = db.scalars(select(SeasonalPrize).where(SeasonalPrize.user_id == u.id)).all()
+    # Хелпер для надежной фильтрации по месяцу (поддерживает "YYYY-MM" и "DD.MM.YYYY")
+    def matches_month(item_dict: dict, m: str | None) -> bool:
+        if not m:
+            return True
+        m_clean = m.strip()
         
+        # 1. Проверка по ISO-дате (start_time: "2024-05-18T08:00:00...")
+        start_iso = str(item_dict.get("start_time") or item_dict.get("created_at") or "")
+        if start_iso.startswith(m_clean):
+            return True
+            
+        # 2. Проверка по локальной дате (date: "18.05.2024")
+        date_str = str(item_dict.get("date") or "")
+        if "-" in m_clean:
+            parts = m_clean.split("-")
+            if len(parts) >= 2:
+                year, month_num = parts[0], parts[1].zfill(2)
+                if f".{month_num}.{year}" in date_str:
+                    return True
+        elif "." in m_clean and date_str.endswith(m_clean):
+            return True
+
+        return False
+
+    # -------------------------------------------------------------
+    # 1. SCOPE = "my" (Смены текущего сотрудника)
+    # -------------------------------------------------------------
+    if scope == "my":
+        shifts = db.scalars(
+            select(Shift).where(Shift.user_id == u.id)
+        ).all()
+        fines = db.scalars(
+            select(StandaloneFine).where(StandaloneFine.user_id == u.id)
+        ).all()
+        prizes = db.scalars(
+            select(SeasonalPrize).where(SeasonalPrize.user_id == u.id)
+        ).all()
+
         items = []
         for s in shifts:
-            items.append((_format_history(s, True, db), s.start_time))
+            items.append((_format_history(s, True, db), s.start_time or s.created_at))
         for f in fines:
             items.append((_format_history(f, False, db), f.created_at))
         for p in prizes:
             items.append((_format_prize_history(p, db), p.created_at))
-            
-        def key_fn(x):
+
+        def key_fn_my(x):
             dct, dt = x
             if sort_by in ("income", "calculated_salary"):
                 return float(dct.get("income", 0) or dct.get("amount", 0) or 0)
@@ -61,24 +98,44 @@ def get_unified_shifts(
             elif sort_by in ("user", "userName", "user_full_name"):
                 return str(dct.get("userName", "") or "")
             return dt or datetime.min.replace(tzinfo=timezone.utc)
-            
-        res = [x[0] for x in sorted(items, key=key_fn, reverse=reverse)]
-        if month:
-            res = [x for x in res if str(x.get("start_time") or x.get("created_at") or "").startswith(month) or str(x.get("date") or "").endswith(month)]
-        return res
 
+        sorted_items = [x[0] for x in sorted(items, key=key_fn_my, reverse=reverse)]
+        return [item for item in sorted_items if matches_month(item, month)]
+
+    # -------------------------------------------------------------
+    # 2. SCOPE = "managed" (Смены для руководителя)
+    # -------------------------------------------------------------
     elif scope == "managed":
         if u.role not in ("manager", "owner", "admin"):
-            raise HTTPException(403, "Доступ запрещен")
+            raise HTTPException(status_code=403, detail="Доступ запрещен")
+
         stmt = select(Shift)
+
         if u.role == "manager":
-            ids = db.scalars(select(PVZ.id).where(PVZ.is_active, PVZ.manager_user_id == u.id)).all()
+            # Находим все ПВЗ, которыми управляет данный руководитель
+            managed_pvz_ids = db.scalars(
+                select(PVZ.id).where(PVZ.manager_user_id == u.id)
+            ).all()
+
             uids_set = {u.id}
-            if ids:
-                uids = db.scalars(select(User.id).where(User.is_active, User.assigned_pvz_ids.overlap(list(ids)))).all()
-                uids_set.update(uids)
-            stmt = stmt.where(Shift.user_id.in_(list(uids_set)))
-            
+            if managed_pvz_ids:
+                # Находим сотрудников (постоянных и с временным доступом)
+                employee_uids = db.scalars(
+                    select(User.id).where(
+                        (User.assigned_pvz_ids.overlap(list(managed_pvz_ids))) |
+                        (User.selected_pvz_id.in_(list(managed_pvz_ids)))
+                    )
+                ).all()
+                uids_set.update(employee_uids)
+
+                # ✅ ГАРАНТИРОВАННАЯ ВЫБОРКА: по ID ПВЗ менеджера ИЛИ по ID сотрудников
+                stmt = stmt.where(
+                    (Shift.pvz_id.in_(list(managed_pvz_ids))) |
+                    (Shift.user_id.in_(list(uids_set)))
+                )
+            else:
+                stmt = stmt.where(Shift.user_id.in_(list(uids_set)))
+
         sort_col_map = {
             "id": Shift.id,
             "created_at": Shift.created_at,
@@ -94,39 +151,43 @@ def get_unified_shifts(
             "userName": Shift.user_full_name,
             "user_full_name": Shift.user_full_name,
         }
-        col = sort_col_map.get(sort_by, Shift.id)
-        stmt = stmt.order_by(col.desc() if order == "desc" else col.asc())
-        shifts = db.scalars(stmt).all()
-        
+        col = sort_col_map.get(sort_by, Shift.created_at)
+        shifts = db.scalars(stmt.order_by(col.desc() if order == "desc" else col.asc())).all()
+
         out = []
         for s in shifts:
             formatted = _format_history(s, True, db)
-            if month:
-                s_date = str(formatted.get("start_time") or formatted.get("created_at") or "")
-                if not s_date.startswith(month):
-                    continue
-            out.append(formatted)
+            if matches_month(formatted, month):
+                out.append(formatted)
+
         return out
 
+    # -------------------------------------------------------------
+    # 3. SCOPE = "all" (Все смены для собственников / админов)
+    # -------------------------------------------------------------
     elif scope == "all":
         if u.role not in ("owner", "admin"):
-            raise HTTPException(403, "Доступ только для администраторов")
+            raise HTTPException(status_code=403, detail="Доступ только для администраторов")
+
         shifts = db.scalars(select(Shift)).all()
-        
+
         out = []
         for s in shifts:
             formatted = _format_history(s, True, db)
-            if month:
-                s_date = str(formatted.get("start_time") or formatted.get("created_at") or "")
-                if not s_date.startswith(month):
-                    continue
-            out.append({
-                **formatted,
-                "total_hours": round(((ensure_utc(s.end_time) or now_utc()) - ensure_utc(s.start_time)).total_seconds()/3600, 2) if s.start_time else 0,
-                "calculated_salary": s.income
-            })
-            
-        def key_fn(x):
+            if matches_month(formatted, month):
+                total_h = 0.0
+                if s.start_time:
+                    end_dt = ensure_utc(s.end_time) or now_utc()
+                    start_dt = ensure_utc(s.start_time)
+                    total_h = round((end_dt - start_dt).total_seconds() / 3600.0, 2)
+
+                out.append({
+                    **formatted,
+                    "total_hours": total_h,
+                    "calculated_salary": s.income,
+                })
+
+        def key_fn_all(x):
             if sort_by in ("income", "calculated_salary"):
                 return float(x.get("income", 0) or x.get("amount", 0) or 0)
             elif sort_by in ("fine_amount", "amount"):
@@ -136,8 +197,8 @@ def get_unified_shifts(
             elif sort_by in ("user", "userName", "user_full_name"):
                 return str(x.get("userName", "") or "")
             return x.get("created_at") or ""
-            
-        return sorted(out, key=key_fn, reverse=reverse)
+
+        return sorted(out, key=key_fn_all, reverse=reverse)
 
 # --- СМЕНЫ ПВЗ ---
 

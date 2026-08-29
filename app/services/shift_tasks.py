@@ -99,7 +99,17 @@ def _format_prize_history(p: SeasonalPrize, db: Session | None = None) -> dict:
 def _format_history(item: Shift | StandaloneFine, is_shift: bool, db: Session | None = None) -> dict:
     start_time_raw = item.start_time if is_shift else item.created_at
     end_time_raw = getattr(item, "end_time", None)
-    
+
+    # Определяем часовой пояс пользователя или ПВЗ
+    tz_name = "Europe/Moscow"
+    if db and getattr(item, "user_id", None):
+        user_obj = db.get(User, item.user_id)
+        if user_obj and user_obj.timezone:
+            tz_name = user_obj.timezone
+
+    local_start = localize_datetime(start_time_raw, tz_name) if start_time_raw else None
+    local_end = localize_datetime(end_time_raw, tz_name) if end_time_raw else None
+
     def format_iso(dt: datetime | None) -> str | None:
         if not dt:
             return None
@@ -116,7 +126,8 @@ def _format_history(item: Shift | StandaloneFine, is_shift: bool, db: Session | 
         shift = db.get(Shift, item.shift_id)
         if shift:
             shift_start_time_iso = format_iso(shift.start_time)
-            shift_date_str = shift.start_time.strftime("%d.%m.%Y") if shift.start_time else None
+            s_local = localize_datetime(shift.start_time, tz_name)
+            shift_date_str = s_local.strftime("%d.%m.%Y") if s_local else None
             shift_pvz_name = shift.pvz_name
     elif is_shift and db:
         sf_list = db.scalars(select(StandaloneFine).where(StandaloneFine.shift_id == item.id)).all()
@@ -135,9 +146,9 @@ def _format_history(item: Shift | StandaloneFine, is_shift: bool, db: Session | 
         "item_type": "shift" if is_shift else "fine",
         "user_id": item.user_id,
         "pvz": getattr(item, "pvz_name", "Штраф (Вне смены)"), 
-        "date": start_time_raw.strftime("%d.%m.%Y") if start_time_raw else "", 
-        "start": start_time_raw.strftime("%H:%M") if start_time_raw else "", 
-        "end": end_time_raw.strftime("%H:%M") if end_time_raw else None,
+        "date": local_start.strftime("%d.%m.%Y") if local_start else "", 
+        "start": local_start.strftime("%H:%M") if local_start else "", 
+        "end": local_end.strftime("%H:%M") if local_end else None,
         "start_time": format_iso(start_time_raw),
         "end_time": format_iso(end_time_raw),
         "created_at": format_iso(item.created_at) if hasattr(item, "created_at") else format_iso(start_time_raw),
