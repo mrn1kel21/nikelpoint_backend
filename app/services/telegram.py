@@ -109,7 +109,9 @@ async def upload_avatar_to_telegram(file: UploadFile, caption: str) -> tuple[str
     async with httpx.AsyncClient(timeout=30.0) as client:
         data = {'chat_id': TELEGRAM_STORAGE_CHAT_ID, 'caption': caption}
         res = await client.post(url, data=data, files={'document': (filename, content, content_type)})
-        res.raise_for_status()
+        if not res.is_success:
+            raise HTTPException(500, f"Telegram API error: {res.status_code} - {res.text}")
+            
         result = res.json()
         if not result.get("ok"): 
             raise HTTPException(500, "Ошибка загрузки аватарки в Telegram")

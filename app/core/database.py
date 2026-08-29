@@ -32,12 +32,12 @@ def get_or_404(db: Session, model: Any, obj_id: int, msg: str = "Объект н
     return obj
 
 def check_and_add_application_columns():
-    """Авто-миграция: гарантированно добавляет отсутствующие столбцы в PostgreSQL при запуске."""
+    """Авто-миграция: гарантированно и изолированно добавляет отсутствующие столбцы в PostgreSQL при запуске."""
     statements = [
-        "ALTER TABLE users ADD COLUMN IF NOT EXISTS vk_id VARCHAR(64)",
-        "ALTER TABLE users ADD COLUMN IF NOT EXISTS timezone VARCHAR(64) DEFAULT 'Europe/Moscow'",
         "ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_path TEXT",
         "ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_message_id BIGINT",
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS vk_id VARCHAR(64)",
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS timezone VARCHAR(64) DEFAULT 'Europe/Moscow'",
         "ALTER TABLE users ADD COLUMN IF NOT EXISTS yandex_id VARCHAR(64)",
         "ALTER TABLE users ADD COLUMN IF NOT EXISTS max_id VARCHAR(64)",
         "ALTER TABLE users ADD COLUMN IF NOT EXISTS max_token VARCHAR(64)",
@@ -46,13 +46,10 @@ def check_and_add_application_columns():
         "ALTER TABLE notifications ADD COLUMN IF NOT EXISTS pvz_id INTEGER",
         "ALTER TABLE notifications ADD COLUMN IF NOT EXISTS status VARCHAR(32)",
     ]
-    try:
-        with engine.begin() as conn:
-            for stmt in statements:
-                try:
-                    conn.execute(text(stmt))
-                except Exception as err:
-                    print(f"[MIGRATION-STEP-WARN] {stmt}: {err}")
-        print("[BACKEND] Схема базы данных успешно проверена и обновлена.")
-    except Exception as e:
-        print(f"[MIGRATION-ERROR] Ошибка миграции БД: {e}")
+    for stmt in statements:
+        try:
+            with engine.begin() as conn:
+                conn.execute(text(stmt))
+        except Exception as err:
+            print(f"[MIGRATION-STEP-WARN] {stmt}: {err}")
+    print("[BACKEND] Схема базы данных успешно проверена и обновлена.")

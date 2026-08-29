@@ -30,8 +30,6 @@ def _save_file_db(
         file_category=cat, pvz_id=pvz_id, shift_id=shift_id, report_type=cat
     ))
 
-# --- ЗАГРУЗКА И РАЗДАЧА ФАЙЛОВ ---
-
 @router.post("/upload")
 async def upload_generic_file(
     file: UploadFile = File(...), 
@@ -83,8 +81,7 @@ async def upload_report(
 
 @router.get("/files/{file_id:path}")
 async def serve_file(file_id: str):
-    """Публичный эндпоинт для раздачи аватарок, фото смен и документов в браузере с локальным кэшированием."""
-    # 1. Проверяем локальный файл
+    """Раздача аватарок WebP, фото смен и документов с кэшированием."""
     safe_name = re.sub(r"[^a-zA-Z0-9_\-.]", "_", file_id)
     local_cached = UPLOAD_DIR / safe_name
     if local_cached.is_file():
@@ -98,7 +95,6 @@ async def serve_file(file_id: str):
     if not TELEGRAM_BOT_TOKEN:
         raise HTTPException(500, "Telegram Bot Token не настроен")
 
-    # 2. Скачиваем файл из Telegram и кэшируем
     try:
         async with httpx.AsyncClient(timeout=30.0) as client:
             res = await client.get(
@@ -121,7 +117,6 @@ async def serve_file(file_id: str):
 
             file_bytes = file_res.content
 
-            # Сохраняем в кэш
             try:
                 local_cached.write_bytes(file_bytes)
             except Exception as e:
@@ -159,11 +154,8 @@ def delete_stored_file(file_id: int, u: User = Depends(get_current_user), db: Se
     db.commit()
     return {"status": "success"}
 
-# --- ШАБЛОНЫ И ЗАЯВЛЕНИЯ ---
-
 @router.get("/auth/templates/{doc_type}")
 def download_template(doc_type: str):
-    """Публичный эндпоинт скачивания бланков заявлений."""
     if doc_type not in {"sick", "vacation", "resignation", "other"}:
         raise HTTPException(400, "Неверный тип шаблона")
     file_path = TEMPLATES_DIR / f"{doc_type}.pdf"

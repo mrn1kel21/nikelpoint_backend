@@ -1,4 +1,5 @@
 import re
+import traceback
 from typing import Literal, List
 from datetime import timedelta
 from fastapi import APIRouter, Depends, HTTPException, File, UploadFile, BackgroundTasks
@@ -49,7 +50,14 @@ def fetch_users_with_stats(db: Session, users: List[User]) -> List[UserOut]:
     
     prizes_map = {}
     for p in prizes:
-        p_out = SeasonalPrizeOut(id=p.id, season=p.season, rank=p.rank, amount=p.amount, congratulations=p.congratulations, created_at=p.created_at)
+        p_out = SeasonalPrizeOut(
+            id=p.id, 
+            season=p.season or "Премия", 
+            rank=p.rank or 0, 
+            amount=p.amount or 0, 
+            congratulations=p.congratulations or "", 
+            created_at=p.created_at
+        )
         prizes_map.setdefault(p.user_id, []).append(p_out)
     
     out_list = []
@@ -134,7 +142,6 @@ async def upload_avatar(
     except HTTPException:
         raise
     except Exception as e:
-        import traceback
         traceback.print_exc()
         db.rollback()
         raise HTTPException(status_code=500, detail=f"Ошибка сохранения аватара: {str(e)}")
