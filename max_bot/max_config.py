@@ -11,9 +11,9 @@ logging.basicConfig(
 logger = logging.getLogger("max_bot")
 
 MAX_TOKEN = os.getenv("MAX_BOT_TOKEN") or os.getenv("MAX_TOKEN", "f9LHodD0cOJvm09n1-yZArz9WOQ9ifORT8eDA-ufZlGas2tKq0PKnv_gI2JG51eq6IJjP155Hm9x756IlRom")
-BACKEND_URL = os.getenv("BACKEND_URL", "https://nikelpoint-backend.onrender.com").rstrip("/")
+BACKEND_URL = os.getenv("BACKEND_URL", "https://api.mrnikel.ru").rstrip("/")
 BOT_INTERNAL_KEY = os.getenv("INTERNAL_BOT_KEY", "")
-SITE_URL = os.getenv("SITE_URL", "https://nikelpoint-frontend.vercel.app")
+SITE_URL = os.getenv("SITE_URL", "https://mrnikel.ru")
 
 SHIFTS_PER_PAGE = 5
 FINES_PER_PAGE = 5

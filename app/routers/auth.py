@@ -352,7 +352,7 @@ async def yandex_bind(data: YandexBindRequest, u: User = Depends(get_current_use
 @router.get("/auth/oauth/yandex/callback")
 async def yandex_oauth_callback(code: str = Query(...), state: str | None = Query(None), db: Session = Depends(get_db)):
     """Обработчик редиректа от Яндекс ID"""
-    backend_base = os.getenv('BACKEND_URL', 'https://nikelpoint-backend.onrender.com').rstrip('/')
+    backend_base = os.getenv('BACKEND_URL', 'https://api.mrnikel.ru').rstrip('/')
     callback_url = f"{backend_base}/auth/oauth/yandex/callback"
 
     target_uid, target_email, full_name, avatar_url = await exchange_yandex_code_for_user_info(

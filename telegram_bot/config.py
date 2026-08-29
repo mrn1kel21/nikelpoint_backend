@@ -13,10 +13,10 @@ logging.basicConfig(
 logger = logging.getLogger("telegram_bot")
 
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
-BACKEND_URL = os.getenv("BACKEND_URL", "https://nikelpoint-backend.onrender.com").rstrip("/")
+BACKEND_URL = os.getenv("BACKEND_URL", "https://api.mrnikel.ru").rstrip("/")
 PROXY_URL = os.getenv("TELEGRAM_PROXY")
 BOT_INTERNAL_KEY = os.getenv("INTERNAL_BOT_KEY", "")
-SITE_URL = os.getenv("SITE_URL", "https://nikelpoint-frontend.vercel.app")
+SITE_URL = os.getenv("SITE_URL", "https://mrnikel.ru")
 
 # Пагинация для списков в боте
 SHIFTS_PER_PAGE = 5

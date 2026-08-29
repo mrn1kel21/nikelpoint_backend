@@ -3,7 +3,7 @@ import httpx
 
 async def register_max_webhook():
     max_token = os.getenv("MAX_BOT_TOKEN", "f9LHodD0cOJvm09n1-yZArz9WOQ9ifORT8eDA-ufZlGas2tKq0PKnv_gI2JG51eq6IJjP155Hm9x756IlRom")
-    backend_url = os.getenv("BACKEND_URL", "https://nikelpoint-backend.onrender.com").rstrip("/")
+    backend_url = os.getenv("BACKEND_URL", "https://api.mrnikel.ru").rstrip("/")
     webhook_url = f"{backend_url}/auth/max-webhook"
 
     url = "https://platform-api2.max.ru/subscriptions"

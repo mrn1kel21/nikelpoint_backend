@@ -98,6 +98,9 @@ app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
+        "https://mrnikel.ru",               # 👈 Ваш новый фронтенд
+        "https://www.mrnikel.ru",           # 👈 Фронтенд с www
+        "https://api.mrnikel.ru",           # 👈 Ваш новый бэкенд
         "https://nikelpoint-frontend.vercel.app",
         "https://nikelpoint-backend.onrender.com",
         "http://localhost:5173",

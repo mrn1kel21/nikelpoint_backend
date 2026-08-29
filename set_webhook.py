@@ -7,7 +7,7 @@ import urllib.error
 MAX_TOKEN = "f9LHodD0cOJvm09n1-yZArz9WOQ9ifORT8eDA-ufZlGas2tKq0PKnv_gI2JG51eq6IJjP155Hm9x756IlRom"
 
 # Вставьте ваш реальный HTTPS-адрес сервиса на Render
-WEBHOOK_URL = "https://nikelpoint-backend.onrender.com/auth/max-webhook"
+WEBHOOK_URL = "https://api.mrnikel.ru/auth/max-webhook"
 # =================
 
 url = "https://platform-api2.max.ru/subscriptions"

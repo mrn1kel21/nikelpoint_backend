@@ -87,7 +87,9 @@ DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./app.db")
 if DATABASE_URL.startswith("postgres://"):
     DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
 
-is_external_pg = "postgresql" in DATABASE_URL and (".render.com" in DATABASE_URL or "oregon-postgres" in DATABASE_URL)
+is_external_pg = "postgresql" in DATABASE_URL and any(
+    host in DATABASE_URL for host in [".render.com", "oregon-postgres", "supabase.co", "supabase.com", "pooler.supabase.com"]
+)
 
 CONNECT_ARGS = {}
 if is_external_pg:
@@ -123,7 +125,7 @@ VK_CLIENT_SECRET_ANDROID = os.getenv("VK_CLIENT_SECRET_ANDROID", "")
 VAPID_PRIVATE_KEY = os.getenv("VAPID_PRIVATE_KEY", "BO6BG1DtfQDuk-KES4K4QoJUZZY6Lgw9M2yx_g1j57x2nh7gCM9d3K-k2apvB9wSKC05RHI7CkgkVP8CniUnTP0")
 VAPID_CLAIMS = {"sub": os.getenv("VAPID_ADMIN_EMAIL", "mailto:nikolaikuzm0@gmail.com")}
 
-SITE_URL = os.getenv("SITE_URL", "https://nikelpoint-frontend.vercel.app")
+SITE_URL = os.getenv("SITE_URL", "https://mrnikel.ru")
 
 SHIFT_KEYS = ("pkg_mailka", "pkg_medium", "pkg_large", "tape", "re_16_25", "re_25_40", "re_30_40", "re_50_60", "re_70_80")
 ALLOWED_USER_ROLES = {"user", "employee", "manager", "owner"}
