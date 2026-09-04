@@ -15,7 +15,7 @@ from app.models.shift import Shift, ShiftRate
 from app.models.pvz import PVZ
 from app.models.user import User
 from app.models.common import StandaloneFine, SeasonalPrize
-from app.schemas.shift import ShiftOut, ShiftOpenRequest, ShiftCloseRequest, ManualShiftRequest, UpdateShiftRatesRequest
+from app.schemas.shift import ShiftOut, ShiftOpenRequest, ShiftCloseRequest, ManualShiftRequest, UpdateShiftRatesRequest, PvzShiftsResponse
 from app.services.push import add_notification
 from app.services.websocket import broadcast_pvz_shift_status, broadcast_data_update
 from app.services.shift_tasks import get_rate_for_role, _format_history, _format_prize_history
@@ -32,14 +32,13 @@ def get_unified_shifts(
     u: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    """
-    Получение списка смен с учётом роли пользователя,
-    прикреплённых ПВЗ и фильтрации по периоду.
-    """
     if u.role == "admin" and scope == "my":
         scope = "all"
 
     reverse = (order == "desc")
+
+    # 👇 ВОТ ЗДЕСЬ (1 быстрый запрос на весь эндпоинт):
+    users_tz = dict(db.execute(select(User.id, User.timezone)).all())
 
     # Хелпер для надежной фильтрации по месяцу (поддерживает "YYYY-MM" и "DD.MM.YYYY")
     def matches_month(item_dict: dict, m: str | None) -> bool:
@@ -81,11 +80,11 @@ def get_unified_shifts(
 
         items = []
         for s in shifts:
-            items.append((_format_history(s, True, db), s.start_time or s.created_at))
+            items.append((_format_history(s, True, db, users_tz), s.start_time or s.created_at))
         for f in fines:
-            items.append((_format_history(f, False, db), f.created_at))
+            items.append((_format_history(f, False, db, users_tz), f.created_at))
         for p in prizes:
-            items.append((_format_prize_history(p, db), p.created_at))
+            items.append((_format_prize_history(p, db, users_tz), p.created_at))
 
         def key_fn_my(x):
             dct, dt = x
@@ -156,10 +155,9 @@ def get_unified_shifts(
 
         out = []
         for s in shifts:
-            formatted = _format_history(s, True, db)
+            formatted = _format_history(s, True, db, users_tz)
             if matches_month(formatted, month):
                 out.append(formatted)
-
         return out
 
     # -------------------------------------------------------------
@@ -173,7 +171,7 @@ def get_unified_shifts(
 
         out = []
         for s in shifts:
-            formatted = _format_history(s, True, db)
+            formatted = _format_history(s, True, db, users_tz)
             if matches_month(formatted, month):
                 total_h = 0.0
                 if s.start_time:
@@ -202,9 +200,12 @@ def get_unified_shifts(
 
 # --- СМЕНЫ ПВЗ ---
 
-@router.get("/shift/pvz/{pvz_id}")
+@router.get("/shift/pvz/{pvz_id}", response_model=PvzShiftsResponse)
 def get_pvz_shifts(pvz_id: int, u: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    shifts = db.scalars(select(Shift).where(Shift.pvz_id == pvz_id, Shift.status == "active")).all()
+    shifts = db.scalars(
+        select(Shift).where(Shift.pvz_id == pvz_id, Shift.status == "active")
+    ).all()
+    
     return {
         "main_employee": next((s for s in shifts if s.shift_role == "main_employee"), None), 
         "additional_employee": next((s for s in shifts if s.shift_role == "additional_employee"), None)

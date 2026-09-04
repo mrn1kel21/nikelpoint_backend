@@ -29,6 +29,20 @@ STATUS_MAP = {
     "active": "Активна"
 }
 
+_session: aiohttp.ClientSession | None = None
+
+def get_bot_session() -> aiohttp.ClientSession:
+    global _session
+    if _session is None or _session.closed:
+        timeout = aiohttp.ClientTimeout(total=12)
+        _session = aiohttp.ClientSession(timeout=timeout)
+    return _session
+
+async def close_bot_session() -> None:
+    global _session
+    if _session and not _session.closed:
+        await _session.close()
+
 def format_rubles(val: Any) -> str:
     """Форматирует число в финансовый вид рублей до сотых (например: 1 234,56 ₽)."""
     try:
@@ -151,48 +165,50 @@ def format_profile(user: dict, prizes_count: int = 0) -> str:
 
 async def fetch_profile(telegram_id: str) -> Optional[dict]:
     headers = {"X-Bot-Key": BOT_INTERNAL_KEY} if BOT_INTERNAL_KEY else {}
-    timeout = aiohttp.ClientTimeout(total=12)
+    session = get_bot_session()
     try:
-        async with aiohttp.ClientSession(headers=headers, timeout=timeout) as session:
-            async with session.get(f"{BACKEND_URL}/auth/telegram/profile/{telegram_id}") as response:
-                if response.status == 200: return await response.json()
-    except Exception as exc: logger.error(f"fetch_profile error: {exc}")
+        async with session.get(f"{BACKEND_URL}/auth/telegram/profile/{telegram_id}", headers=headers) as response:
+            if response.status == 200:
+                return await response.json()
+    except Exception as exc:
+        logger.error(f"fetch_profile error: {exc}")
     return None
 
 async def fetch_shifts(telegram_id: str) -> list:
     headers = {"X-Bot-Key": BOT_INTERNAL_KEY} if BOT_INTERNAL_KEY else {}
-    timeout = aiohttp.ClientTimeout(total=12)
+    session = get_bot_session()
     try:
-        async with aiohttp.ClientSession(headers=headers, timeout=timeout) as session:
-            async with session.get(f"{BACKEND_URL}/auth/telegram/shifts/{telegram_id}") as response:
-                if response.status == 200:
-                    data = await response.json()
-                    return data if isinstance(data, list) else []
-    except Exception as exc: logger.error(f"fetch_shifts error: {exc}")
+        async with session.get(f"{BACKEND_URL}/auth/telegram/shifts/{telegram_id}", headers=headers) as response:
+            if response.status == 200:
+                data = await response.json()
+                return data if isinstance(data, list) else []
+    except Exception as exc:
+        logger.error(f"fetch_shifts error: {exc}")
     return []
 
 async def fetch_fines(telegram_id: str) -> list:
     headers = {"X-Bot-Key": BOT_INTERNAL_KEY} if BOT_INTERNAL_KEY else {}
-    timeout = aiohttp.ClientTimeout(total=12)
+    session = get_bot_session()
     try:
-        async with aiohttp.ClientSession(headers=headers, timeout=timeout) as session:
-            async with session.get(f"{BACKEND_URL}/auth/telegram/fines/{telegram_id}") as response:
-                if response.status == 200:
-                    data = await response.json()
-                    return data if isinstance(data, list) else []
-    except Exception as exc: logger.error(f"fetch_fines error: {exc}")
+        async with session.get(f"{BACKEND_URL}/auth/telegram/fines/{telegram_id}", headers=headers) as response:
+            if response.status == 200:
+                data = await response.json()
+                return data if isinstance(data, list) else []
+    except Exception as exc:
+        logger.error(f"fetch_fines error: {exc}")
     return []
 
 async def fetch_prizes(telegram_id: str) -> list:
     headers = {"X-Bot-Key": BOT_INTERNAL_KEY} if BOT_INTERNAL_KEY else {}
-    timeout = aiohttp.ClientTimeout(total=12)
+    session = get_bot_session()
     try:
-        async with aiohttp.ClientSession(headers=headers, timeout=timeout) as session:
-            async with session.get(f"{BACKEND_URL}/auth/telegram/prizes/{telegram_id}") as response:
-                if response.status == 200:
-                    data = await response.json()
-                    if isinstance(data, list): return data
-    except Exception as exc: logger.error(f"fetch_prizes error: {exc}")
+        async with session.get(f"{BACKEND_URL}/auth/telegram/prizes/{telegram_id}", headers=headers) as response:
+            if response.status == 200:
+                data = await response.json()
+                if isinstance(data, list):
+                    return data
+    except Exception as exc:
+        logger.error(f"fetch_prizes error: {exc}")
 
     profile = await fetch_profile(telegram_id)
     if profile and isinstance(profile.get("seasonal_prizes"), list):
@@ -299,19 +315,25 @@ def build_salary_sheet(shifts: list[dict], fines: list[dict], prizes: list[dict]
 
 async def get_timezone_by_coords(lat: float, lon: float) -> Optional[str]:
     url = f"https://timeapi.io/api/TimeZone/coordinate?latitude={lat}&longitude={lon}"
-    async with aiohttp.ClientSession() as session:
-        try:
-            async with session.get(url, timeout=5) as response:
-                if response.status == 200: return (await response.json()).get("timeZone")
-        except Exception as e: logger.error(f"Error fetching timezone: {e}")
+    session = get_bot_session()
+    try:
+        async with session.get(url, timeout=aiohttp.ClientTimeout(total=5)) as response:
+            if response.status == 200:
+                return (await response.json()).get("timeZone")
+    except Exception as e:
+        logger.error(f"Error fetching timezone: {e}")
     return None
 
 async def update_profile_timezone(telegram_id: str, tz_name: str) -> bool:
     headers = {"X-Bot-Key": BOT_INTERNAL_KEY} if BOT_INTERNAL_KEY else {}
-    timeout = aiohttp.ClientTimeout(total=10)
+    session = get_bot_session()
     try:
-        async with aiohttp.ClientSession(headers=headers, timeout=timeout) as session:
-            async with session.post(f"{BACKEND_URL}/auth/telegram/update-timezone/{telegram_id}", json={"timezone": tz_name}) as response:
-                return response.status == 200
-    except Exception as exc: logger.error(f"update_profile_timezone error: {exc}")
+        async with session.post(
+            f"{BACKEND_URL}/auth/telegram/update-timezone/{telegram_id}",
+            json={"timezone": tz_name},
+            headers=headers
+        ) as response:
+            return response.status == 200
+    except Exception as exc:
+        logger.error(f"update_profile_timezone error: {exc}")
     return False

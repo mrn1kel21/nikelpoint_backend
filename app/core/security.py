@@ -1,10 +1,12 @@
 import uuid
 import bcrypt
 import anyio
+import hmac
 from datetime import datetime, timedelta, timezone
 from fastapi import Depends, HTTPException
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from jose import JWTError, jwt
+from sqlalchemy import update
 from sqlalchemy.orm import Session
 
 from app.core.config import (
@@ -67,8 +69,8 @@ def verify_ws_token(token: str) -> int:
         raise ValueError(f"Invalid token: {e}")
 
 def tg_guard(x_bot_key: str):
-    if INTERNAL_BOT_KEY and x_bot_key != INTERNAL_BOT_KEY:
-        raise HTTPException(status_code=403, detail="Forbidden: Invalid bot key")
+    if not INTERNAL_BOT_KEY or not x_bot_key or not hmac.compare_digest(x_bot_key, INTERNAL_BOT_KEY):
+        raise HTTPException(status_code=403, detail="Forbidden: Invalid or missing bot key")
 
 # --- ЗАВИСИМОСТИ FASTAPI ---
 def get_current_user(
@@ -94,10 +96,22 @@ def get_current_user(
     except (ValueError, TypeError):
         raise HTTPException(status_code=401, detail="Invalid token sub")
 
-    # Сброс выбранного ПВЗ по истечении 12 часов
+    # Безопасный сброс выбранного ПВЗ по истечении 12 часов
     if user.selected_pvz_expires_at and now_utc() > ensure_utc(user.selected_pvz_expires_at):
-        user.selected_pvz_id = user.selected_pvz_expires_at = None
-        db.commit()
+        user.selected_pvz_id = None
+        user.selected_pvz_expires_at = None
+        try:
+            db.execute(
+                update(User)
+                .where(User.id == user.id, User.selected_pvz_expires_at < now_utc())
+                .values(selected_pvz_id=None, selected_pvz_expires_at=None)
+            )
+            db.commit()
+        except Exception:
+            db.rollback()
+            # В памяти для текущего запроса значения гарантированно остаются сброшенными
+            user.selected_pvz_id = None
+            user.selected_pvz_expires_at = None
 
     return user
 

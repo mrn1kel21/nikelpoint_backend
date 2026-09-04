@@ -17,6 +17,7 @@ from app.core.config import (
     YANDEX_CLIENT_ID, YANDEX_CLIENT_SECRET, YANDEX_CLIENT_ID_ANDROID, YANDEX_CLIENT_SECRET_ANDROID,
     TELEGRAM_CLIENT_ID, TELEGRAM_CLIENT_ID_ANDROID, validate_file
 )
+from app.core.limiter import limiter
 from app.core.database import get_db, save_obj, get_or_404
 from app.core.security import (
     hash_password_async, verify_password_async, create_access_token, create_refresh_token,
@@ -172,6 +173,7 @@ async def register(
     return u
 
 @router.post("/auth/login", response_model=TokenResponse)
+@limiter.limit("10/minute")
 async def login(request: Request, data: LoginRequest, db: Session = Depends(get_db)):
     u = db.scalar(select(User).where((User.login == data.login) | (User.email == data.login.lower())))
     if not u or not u.password_hash or not await verify_password_async(data.password, u.password_hash):
@@ -202,6 +204,7 @@ def logout(refresh_token: str = Form(...), db: Session = Depends(get_db)):
 # --- ПИН-КОД ---
 
 @router.post("/auth/verify-pin", response_model=TokenResponse)
+@limiter.limit("5/minute")
 async def verify_pin(request: Request, data: VerifyPinRequest, u: User = Depends(get_current_user), db: Session = Depends(get_db)):
     if not u.pin_code_hash or not await verify_password_async(data.pin_code.strip(), u.pin_code_hash):
         raise HTTPException(400, "Неверный ПИН-код")
@@ -216,6 +219,7 @@ async def set_pin_code(data: SetPinCodeRequest, u: User = Depends(get_current_us
     return {"status": "success", "message": "ПИН-код успешно сохранен"}
 
 @router.post("/auth/send-pin-reset-code")
+@limiter.limit("3/minute")
 async def send_pin_reset_code(request: Request, data: SendPinResetCodeRequest, db: Session = Depends(get_db)):
     user = db.scalar(select(User).where(User.email == data.email.strip().lower()))
     if not user:
@@ -231,7 +235,8 @@ async def send_pin_reset_code(request: Request, data: SendPinResetCodeRequest, d
     return {"status": "success", "message": "Код отправлен на почту."}
 
 @router.post("/auth/reset-pin-code", response_model=TokenResponse)
-async def reset_pin_code(data: ResetPinCodeRequest, db: Session = Depends(get_db)):
+@limiter.limit("5/minute")
+async def reset_pin_code(request: Request, data: ResetPinCodeRequest, db: Session = Depends(get_db)):
     user = db.scalar(select(User).where(User.email == data.email.strip().lower()))
     if not user or user.email_verification_code != data.code.strip():
         raise HTTPException(400, "Неверный код сброса")
@@ -574,6 +579,7 @@ def post_max_timezone(max_id: str, data: UpdateTimezoneRequest, x_bot_key: str =
 # --- ПОЧТА И ПАРОЛИ ---
 
 @router.post("/auth/send-verification-code")
+@limiter.limit("3/minute")
 async def send_verification_code(request: Request, data: SendCodeRequest, db: Session = Depends(get_db)):
     user = db.scalar(select(User).where(User.email == data.email.lower()))
     if not user: raise HTTPException(404, "Пользователь не найден")
@@ -592,6 +598,7 @@ def verify_email_code(data: VerifyCodeRequest, db: Session = Depends(get_db)):
     return {"status": "success"}
 
 @router.post("/auth/forgot-password")
+@limiter.limit("3/minute")
 async def forgot_password(request: Request, data: RequestResetRequest, db: Session = Depends(get_db)):
     u = db.scalar(select(User).where(User.phone == re.sub(r"\D", "", data.phone)))
     if not u: return {"message": "Запрос обработан"}
@@ -602,7 +609,8 @@ async def forgot_password(request: Request, data: RequestResetRequest, db: Sessi
     return {"message": "Инструкции отправлены"}
 
 @router.post("/auth/reset-password")
-async def reset_password(data: ResetPasswordRequest, db: Session = Depends(get_db)):
+@limiter.limit("5/minute")
+async def reset_password(request: Request, data: ResetPasswordRequest, db: Session = Depends(get_db)):
     row = db.scalar(select(PasswordResetToken).where(PasswordResetToken.token == data.token, PasswordResetToken.expires_at > now_utc(), PasswordResetToken.used == False))
     if not row or not (u := db.get(User, row.user_id)): raise HTTPException(400, "Ссылка устарела")
     u.password_hash = await hash_password_async(data.new_password)
@@ -611,6 +619,7 @@ async def reset_password(data: ResetPasswordRequest, db: Session = Depends(get_d
     return {"message": "Пароль изменен"}
 
 @router.post("/admin/login", response_model=TokenResponse)
+@limiter.limit("5/minute")
 async def admin_login(request: Request, data: AdminLoginRequest):
     is_valid = await verify_password_async(data.password, ADMIN_PASSWORD) if ADMIN_PASSWORD.startswith(("$2a$", "$2b$")) else hmac.compare_digest(data.password, ADMIN_PASSWORD)
     if data.username != ADMIN_USERNAME or not is_valid: raise HTTPException(401, "Неверный логин/пароль")

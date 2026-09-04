@@ -5,7 +5,7 @@
 import asyncio
 import re
 from datetime import datetime, timedelta, timezone
-from sqlalchemy import select, text
+from sqlalchemy import select, func, update
 from sqlalchemy.orm import Session
 
 from app.core.database import SessionLocal
@@ -16,7 +16,7 @@ from app.models.shift import Shift, ShiftRate
 from app.models.common import StandaloneFine, SeasonalPrize
 from app.schemas.shift import ShiftStats
 from app.services.push import add_notification
-
+from app.services.websocket import broadcast_pvz_shift_status, broadcast_data_update
 
 def get_tz_offset_hours(tz_name: str | None) -> int:
     if not tz_name:
@@ -89,10 +89,13 @@ def shift_stats(obj) -> dict:
     return {k: getattr(obj, k, 0) for k in SHIFT_KEYS}
 
 
-def _format_prize_history(p: SeasonalPrize, db: Session | None = None) -> dict:
+def _format_prize_history(p: SeasonalPrize, db: Session | None = None, users_tz: dict[int, str] | None = None) -> dict:
     tz_name = "Europe/Moscow"
-    if db and getattr(p, "user_id", None):
-        user_obj = db.get(User, p.user_id)
+    uid = getattr(p, "user_id", None)
+    if users_tz is not None and uid in users_tz:
+        tz_name = users_tz[uid] or "Europe/Moscow"
+    elif db and uid:
+        user_obj = db.get(User, uid)
         if user_obj and user_obj.timezone:
             tz_name = user_obj.timezone
 
@@ -117,14 +120,17 @@ def _format_prize_history(p: SeasonalPrize, db: Session | None = None) -> dict:
     }
 
 
-def _format_history(item: Shift | StandaloneFine, is_shift: bool, db: Session | None = None) -> dict:
+def _format_history(item: Shift | StandaloneFine, is_shift: bool, db: Session | None = None, users_cache: dict | None = None) -> dict:
     start_time_raw = item.start_time if is_shift else item.created_at
     end_time_raw = getattr(item, "end_time", None)
 
     # Автоопределение часового пояса пользователя
     tz_name = "Europe/Moscow"
-    if db and getattr(item, "user_id", None):
-        user_obj = db.get(User, item.user_id)
+    uid = getattr(item, "user_id", None)
+    if users_cache is not None and uid in users_cache:
+        tz_name = users_cache[uid] or "Europe/Moscow"
+    elif db and uid:
+        user_obj = db.get(User, uid)
         if user_obj and user_obj.timezone:
             tz_name = user_obj.timezone
 
@@ -193,47 +199,87 @@ def _format_history(item: Shift | StandaloneFine, is_shift: bool, db: Session | 
 
 async def auto_close_expired_shifts():
     db = SessionLocal()
+    closed_shifts_count = 0
+    affected_pvz_ids = set()
+    notifications_to_send = []
+
     try:
+        # 1. Автоочистка истекших временных доступов сотрудников к ПВЗ (12 часов)
+        now_dt = datetime.now(timezone.utc)
+        db.execute(
+            update(User)
+            .where(
+                User.selected_pvz_expires_at.isnot(None),
+                User.selected_pvz_expires_at < now_dt
+            )
+            .values(selected_pvz_id=None, selected_pvz_expires_at=None)
+        )
+
+        # 2. Поиск активных смен
         active_shifts = db.scalars(select(Shift).where(Shift.status == "active")).all()
         for s in active_shifts:
             p = db.get(PVZ, s.pvz_id)
             tz_name = p.timezone if p and p.timezone else "Europe/Moscow"
             tz = get_safe_tz(tz_name)
-            
-            now_local = datetime.now(timezone.utc).astimezone(tz)
+
+            now_local = now_dt.astimezone(tz)
             start_local = s.start_time.astimezone(tz)
-            
+
+            # Если наступил следующий календарный день по местному времени ПВЗ
             if now_local.date() > start_local.date():
                 midnight_local = datetime(
                     start_local.year, start_local.month, start_local.day, 
                     tzinfo=tz
                 ) + timedelta(days=1)
-                
+
                 end_utc = midnight_local.astimezone(timezone.utc)
                 s.end_time = end_utc
                 s.status = "closed"
-                
+
                 hours = max(0.0, (end_utc - s.start_time).total_seconds() / 3600.0)
                 rate = get_rate_for_role(db, s.shift_role)
                 s.income = round(hours * rate, 2)
-                
-                if p:
-                    active_count = db.scalar(
-                        select(text("count(*)")).select_from(Shift).where(
-                            Shift.pvz_id == p.id,
-                            Shift.status == "active",
-                            Shift.id != s.id
-                        )
+
+                closed_shifts_count += 1
+                affected_pvz_ids.add(s.pvz_id)
+
+                notifications_to_send.append({
+                    "user_id": s.user_id,
+                    "pvz_name": s.pvz_name
+                })
+
+        db.flush()
+
+        # 3. Пересчет статуса активности для затронутых ПВЗ
+        for pvz_id in affected_pvz_ids:
+            p = db.get(PVZ, pvz_id)
+            if p:
+                active_count = db.scalar(
+                    select(func.count(Shift.id)).where(
+                        Shift.pvz_id == p.id,
+                        Shift.status == "active"
                     )
-                    p.has_active_shift = bool(active_count)
-                
-                add_notification(
-                    db, None, s.user_id,
-                    "Смена автоматически закрыта",
-                    f"Ваша смена на ПВЗ «{s.pvz_name}» была автоматически закрыта в 00:00 по местному времени.",
-                    "info"
-                )
+                ) or 0
+                p.has_active_shift = (active_count > 0)
+                broadcast_pvz_shift_status(p.id, p.has_active_shift)
+
+        # 4. Единый коммит всех изменений смен и статусов ПВЗ
         db.commit()
+
+        # 5. Рассылка уведомлений и WebSocket-событий
+        for notif in notifications_to_send:
+            add_notification(
+                db, None, notif["user_id"],
+                "Смена автоматически закрыта",
+                f"Ваша смена на ПВЗ «{notif['pvz_name']}» была автоматически закрыта в 00:00 по местному времени.",
+                "info"
+            )
+
+        if closed_shifts_count > 0:
+            broadcast_data_update("shifts_updated")
+            broadcast_data_update("leaderboard_updated")
+            broadcast_data_update("pvz_updated")
+
     except Exception as e:
         print("[AUTO-CLOSE] Ошибка при автозакрытии смен:", e)
         db.rollback()

@@ -60,11 +60,13 @@ def get_unified_fines(
     u: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    """Получение единого списка штрафов с дедупликацией и фильтрацией."""
     if u.role == "admin" and scope == "my":
         scope = "all"
 
     reverse = (order == "desc")
+
+    # 👇 ВОТ ЗДЕСЬ:
+    users_tz = dict(db.execute(select(User.id, User.timezone)).all())
 
     if scope == "my":
         standalone_fines = db.scalars(
@@ -74,8 +76,8 @@ def get_unified_fines(
             select(Shift).where(Shift.user_id == u.id, Shift.fine_amount > 0)
         ).all()
         out = (
-            [_format_history(f, False, db) for f in standalone_fines] +
-            [_format_history(s, True, db) for s in shift_fines if not any(sf.shift_id == s.id for sf in standalone_fines)]
+            [_format_history(f, False, db, users_tz) for f in standalone_fines] +
+            [_format_history(s, True, db, users_tz) for s in shift_fines if not any(sf.shift_id == s.id for sf in standalone_fines)]
         )
 
     elif scope == "managed":
@@ -105,8 +107,8 @@ def get_unified_fines(
             sf_query = sf_query.where(~Shift.id.in_(list(associated_shift_ids)))
         shifts_with_fines = db.scalars(sf_query).all()
         out = (
-            [_format_history(f, False, db) for f in standalone_fines] +
-            [_format_history(s, True, db) for s in shifts_with_fines]
+            [_format_history(f, False, db, users_tz) for f in standalone_fines] +
+            [_format_history(s, True, db, users_tz) for s in shifts_with_fines]
         )
 
     elif scope == "all":
@@ -120,15 +122,20 @@ def get_unified_fines(
             legacy_shifts_query = legacy_shifts_query.where(~Shift.id.in_(list(associated_shift_ids)))
         legacy_shifts = db.scalars(legacy_shifts_query).all()
         out = (
-            [_format_history(f, False, db) for f in standalone_fines] +
-            [_format_history(s, True, db) for s in legacy_shifts]
+            [_format_history(f, False, db, users_tz) for f in standalone_fines] +
+            [_format_history(s, True, db, users_tz) for s in legacy_shifts]
         )
 
     if month:
+        m_clean = month.strip()
+        parts = m_clean.split("-") if "-" in m_clean else []
+        month_suffix = f".{parts[1].zfill(2)}.{parts[0]}" if len(parts) >= 2 else None
+
         out = [
             x for x in out
-            if str(x.get("start_time") or x.get("created_at") or "").startswith(month)
-            or (x.get("date") and f".{month.split('-')[1]}.{month.split('-')[0]}" in str(x.get("date")))
+            if str(x.get("start_time") or x.get("created_at") or "").startswith(m_clean)
+            or (month_suffix and month_suffix in str(x.get("date") or ""))
+            or (x.get("date") and str(x.get("date")).endswith(m_clean))
         ]
 
     def key_fn(x):
@@ -192,16 +199,20 @@ def issue_fine(
 @router.delete("/fines/{f_id}")
 def delete_fine(
     f_id: int,
-    is_standalone: bool = True,
-    bg_tasks: BackgroundTasks = None,
+    is_standalone: bool | None = Query(None),
     u: User = Depends(get_manager_user),
     db: Session = Depends(get_db)
 ):
-    """Универсальная отмена и удаление штрафа."""
-    fine_obj = db.get(StandaloneFine, f_id)
-
-    if fine_obj:
+    """Универсальная отмена и удаление штрафа без коллизий ID."""
+    
+    # 1. Если фронтенд явно запросил удаление отдельного штрафа (StandaloneFine)
+    if is_standalone is True:
+        fine_obj = db.get(StandaloneFine, f_id)
+        if not fine_obj:
+            raise HTTPException(status_code=404, detail="Штраф не найден")
         _check_manager_access_to_user(db, u, fine_obj.user_id)
+        
+        # Если штраф был привязан к смене, уменьшаем удержание в самой смене
         if fine_obj.shift_id:
             shift = db.get(Shift, fine_obj.shift_id)
             if shift:
@@ -209,14 +220,37 @@ def delete_fine(
                 if shift.fine_amount == 0:
                     shift.fine_reason = ""
         db.delete(fine_obj)
-    else:
+
+    # 2. Если фронтенд явно запросил сброс штрафа старой смены (Shift)
+    elif is_standalone is False:
         shift_obj = db.get(Shift, f_id)
-        if shift_obj:
-            _check_manager_access_to_user(db, u, shift_obj.user_id)
-            shift_obj.fine_amount = 0
-            shift_obj.fine_reason = ""
+        if not shift_obj or not shift_obj.fine_amount:
+            raise HTTPException(status_code=404, detail="Смена с активным штрафом не найдена")
+        _check_manager_access_to_user(db, u, shift_obj.user_id)
+        
+        shift_obj.fine_amount = 0
+        shift_obj.fine_reason = ""
+
+    # 3. Fallback: если фронтенд вызвал DELETE /fines/{id} без query-параметра
+    else:
+        fine_obj = db.get(StandaloneFine, f_id)
+        if fine_obj:
+            _check_manager_access_to_user(db, u, fine_obj.user_id)
+            if fine_obj.shift_id:
+                shift = db.get(Shift, fine_obj.shift_id)
+                if shift:
+                    shift.fine_amount = max(0, (shift.fine_amount or 0) - fine_obj.amount)
+                    if shift.fine_amount == 0:
+                        shift.fine_reason = ""
+            db.delete(fine_obj)
         else:
-            raise HTTPException(status_code=404, detail="Штраф не найден")
+            shift_obj = db.get(Shift, f_id)
+            if shift_obj and shift_obj.fine_amount:
+                _check_manager_access_to_user(db, u, shift_obj.user_id)
+                shift_obj.fine_amount = 0
+                shift_obj.fine_reason = ""
+            else:
+                raise HTTPException(status_code=404, detail="Штраф не найден")
 
     db.commit()
 
@@ -242,6 +276,8 @@ def get_unified_prizes(
         scope = "all"
 
     reverse = (order == "desc")
+
+    users_tz = dict(db.execute(select(User.id, User.timezone)).all())
 
     if scope == "my":
         prizes = db.scalars(
@@ -271,13 +307,18 @@ def get_unified_prizes(
             raise HTTPException(status_code=403, detail="Доступ только для администраторов")
         prizes = db.scalars(select(SeasonalPrize)).all()
 
-    out = [_format_prize_history(p, db) for p in prizes]
+    out = [_format_prize_history(p, db, users_tz) for p in prizes]
 
     if month:
+        m_clean = month.strip()
+        parts = m_clean.split("-") if "-" in m_clean else []
+        month_suffix = f".{parts[1].zfill(2)}.{parts[0]}" if len(parts) >= 2 else None
+
         out = [
             x for x in out
-            if str(x.get("created_at") or "").startswith(month)
-            or (x.get("date") and f".{month.split('-')[1]}.{month.split('-')[0]}" in str(x.get("date")))
+            if str(x.get("start_time") or x.get("created_at") or "").startswith(m_clean)
+            or (month_suffix and month_suffix in str(x.get("date") or ""))
+            or (x.get("date") and str(x.get("date")).endswith(m_clean))
         ]
 
     def key_fn(x):

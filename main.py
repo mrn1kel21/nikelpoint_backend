@@ -8,7 +8,6 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.middleware.gzip import GZipMiddleware
 from slowapi import Limiter, _rate_limit_exceeded_handler
-from slowapi.util import get_remote_address
 from slowapi.errors import RateLimitExceeded
 from sqlalchemy import select
 
@@ -18,6 +17,7 @@ sys.path.append(str(project_root / "telegram_bot"))
 
 from max_bot.certs_loader import init_russian_certs
 from app.core.config import IS_RENDER
+from app.core.limiter import limiter
 from app.core.database import engine, Base, SessionLocal, check_and_add_application_columns
 from app.models.shift import ShiftRate
 
@@ -31,7 +31,6 @@ from app.routers import (
 )
 
 logger = logging.getLogger("main")
-limiter = Limiter(key_func=get_remote_address)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -80,6 +79,18 @@ async def lifespan(app: FastAPI):
         await close_max_session()
     except Exception as e:
         print(f"[BACKEND-ERROR] Ошибка закрытия сессии MAX: {e}")
+
+    try:
+        from app.services.email import close_email_client
+        await close_email_client()
+    except Exception as e:
+        print(f"[BACKEND-ERROR] Ошибка закрытия email клиента: {e}")
+
+    try:
+        from telegram_bot.utils import close_bot_session
+        await close_bot_session()
+    except Exception as e:
+        print(f"[BACKEND-ERROR] Ошибка закрытия сессии Telegram: {e}")
 
     engine.dispose()
 

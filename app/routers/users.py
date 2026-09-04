@@ -99,7 +99,11 @@ def fetch_users_with_stats(db: Session, users: List[User]) -> List[UserOut]:
     out_list = []
 
     for u in users:
-        dump = {c.name: getattr(u, c.name, None) for c in User.__table__.columns}
+        dump = {
+            c.name: getattr(u, c.name, None) 
+            for c in User.__table__.columns 
+            if c.name not in ("avatar_data", "avatar_thumb_data")
+        }
         
         raw_assigned = u.assigned_pvz_ids
         clean_assigned = list(raw_assigned) if raw_assigned else []
@@ -108,8 +112,8 @@ def fetch_users_with_stats(db: Session, users: List[User]) -> List[UserOut]:
         avatar_url_val = None
         avatar_full_url_val = None
 
-        if u.avatar_data is not None or getattr(u, "avatar_thumb_data", None) is not None:
-            v_param = int(u.avatar_updated_at.timestamp()) if u.avatar_updated_at else u.id
+        if u.avatar_updated_at is not None:
+            v_param = int(u.avatar_updated_at.timestamp())
             avatar_url_val = f"{backend_base}/users/{u.id}/avatar?size=thumb&v={v_param}"
             avatar_full_url_val = f"{backend_base}/users/{u.id}/avatar?size=full&v={v_param}"
         elif u.avatar_path:

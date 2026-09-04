@@ -54,3 +54,7 @@ class ManualShiftRequest(BaseSchema):
 class UpdateShiftRatesRequest(BaseModel):
     main_employee: int
     additional_employee: int
+
+class PvzShiftsResponse(BaseSchema):
+    main_employee: ShiftOut | None = None
+    additional_employee: ShiftOut | None = None

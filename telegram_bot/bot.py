@@ -9,7 +9,8 @@ from config import bot, dp, SHIFTS_PER_PAGE, BACKEND_URL, BOT_INTERNAL_KEY, logg
 from utils import (
     fetch_profile, fetch_shifts, fetch_fines, fetch_prizes, format_profile, safe_value,
     get_months_from_shifts, filter_shifts_by_month, month_label, format_shift_details,
-    build_salary_sheet, get_timezone_by_coords, update_profile_timezone, format_rubles
+    build_salary_sheet, get_timezone_by_coords, update_profile_timezone, format_rubles,
+    get_bot_session  # 👈 Добавили
 )
 from keyboards import (
     main_menu_keyboard, site_keyboard, bind_keyboard, back_keyboard,
@@ -266,34 +267,33 @@ async def process_binding(callback: types.CallbackQuery):
 
     headers = {"X-Bot-Key": BOT_INTERNAL_KEY} if BOT_INTERNAL_KEY else {}
     payload = {"token": token, "telegram_id": telegram_id}
-    timeout = aiohttp.ClientTimeout(total=12)
 
     try:
-        async with aiohttp.ClientSession(headers=headers, timeout=timeout) as session:
-            async with session.post(f"{BACKEND_URL}/auth/telegram-bind", json=payload) as response:
-                if response.status == 200:
-                    res_data = await response.json()
-                    name = safe_value(res_data.get("full_name"), "Сотрудник")
-                    await callback.message.edit_text(
-                        "🎉 <b>Успешно!</b>\n\n"
-                        f"Аккаунт сотрудника <b>{name}</b> привязан к вашему Telegram.\n\n"
-                        "Вы можете перейти в главное меню управления бота.",
-                        parse_mode="HTML",
-                        reply_markup=main_menu_keyboard(),
-                    )
-                    await callback.answer("Привязка выполнена!")
-                    return
-                try:
-                    error_data = await response.json()
-                    error_detail = safe_value(error_data.get("detail"), "Неизвестная ошибка")
-                except Exception:
-                    error_detail = "Неизвестная ошибка на сервере"
-
+        session = get_bot_session()
+        async with session.post(f"{BACKEND_URL}/auth/telegram-bind", json=payload, headers=headers) as response:
+            if response.status == 200:
+                res_data = await response.json()
+                name = safe_value(res_data.get("full_name"), "Сотрудник")
                 await callback.message.edit_text(
-                    f"❌ <b>Ошибка сопряжения аккаунта:</b>\n{error_detail}",
-                    parse_mode="HTML", reply_markup=back_keyboard(),
+                    "🎉 <b>Успешно!</b>\n\n"
+                    f"Аккаунт сотрудника <b>{name}</b> привязан к вашему Telegram.\n\n"
+                    "Вы можете перейти в главное меню управления бота.",
+                    parse_mode="HTML",
+                    reply_markup=main_menu_keyboard(),
                 )
-                await callback.answer("Ошибка", show_alert=True)
+                await callback.answer("Привязка выполнена!")
+                return
+            try:
+                error_data = await response.json()
+                error_detail = safe_value(error_data.get("detail"), "Неизвестная ошибка")
+            except Exception:
+                error_detail = "Неизвестная ошибка на сервере"
+
+            await callback.message.edit_text(
+                f"❌ <b>Ошибка сопряжения аккаунта:</b>\n{error_detail}",
+                parse_mode="HTML", reply_markup=back_keyboard(),
+            )
+            await callback.answer("Ошибка", show_alert=True)
     except Exception as exc:
         logger.error(f"process_binding server communication error: {exc}")
         await callback.message.edit_text(
