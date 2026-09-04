@@ -9,7 +9,7 @@ from typing import Literal
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request, Form, File, UploadFile, Query, Header
 from fastapi.responses import HTMLResponse
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from app.core.config import (
@@ -46,6 +46,28 @@ from max_bot.bot import process_bot_started, process_callback, process_message
 
 router = APIRouter(tags=["Auth"])
 
+def normalize_ru_phone(raw_phone: str) -> str:
+    """Приводит номер телефона РФ к единому формату: 7XXXXXXXXXX."""
+    digits = re.sub(r"\D", "", raw_phone or "")
+    if len(digits) == 11 and digits.startswith("8"):
+        return "7" + digits[1:]
+    if len(digits) == 10 and digits.startswith("9"):
+        return "7" + digits
+    return digits
+
+
+def mask_email(email: str | None) -> str:
+    """Маскирует email для безопасного отображения в UI (напр., iv***v@gmail.com)."""
+    if not email or "@" not in email:
+        return ""
+    name, domain = email.split("@", 1)
+    if len(name) <= 2:
+        masked_name = name[0] + "***"
+    elif len(name) <= 4:
+        masked_name = name[0] + "***" + name[-1]
+    else:
+        masked_name = name[:2] + "***" + name[-1]
+    return f"{masked_name}@{domain}"
 
 # --- ВСПОМОГАТЕЛЬНЫЙ МЕТОД ЯНДЕКС ID ---
 
@@ -599,14 +621,90 @@ def verify_email_code(data: VerifyCodeRequest, db: Session = Depends(get_db)):
 
 @router.post("/auth/forgot-password")
 @limiter.limit("3/minute")
-async def forgot_password(request: Request, data: RequestResetRequest, db: Session = Depends(get_db)):
-    u = db.scalar(select(User).where(User.phone == re.sub(r"\D", "", data.phone)))
-    if not u: return {"message": "Запрос обработан"}
+async def forgot_password(
+    request: Request,
+    data: RequestResetRequest,
+    db: Session = Depends(get_db)
+):
+    phone_digits = normalize_ru_phone(data.phone)
+    if not phone_digits or len(phone_digits) < 10:
+        return {"message": "Запрос принят. Если номер зарегистрирован, инструкции отправлены на привязанную почту."}
+
+    # Поиск с поддержкой как 7XXXXXXXXXX, так и возможного 10-значного формата в БД
+    search_candidates = [phone_digits]
+    if phone_digits.startswith("7") and len(phone_digits) == 11:
+        search_candidates.append(phone_digits[1:])  # 9XXXXXXXXX
+
+    u = db.scalar(
+        select(User).where(
+            User.phone.in_(search_candidates),
+            User.is_active == True
+        )
+    )
+
+    # Если пользователь не найден — возвращаем 200 без утечки данных
+    if not u or not u.email:
+        return {"message": "Запрос принят. Если номер зарегистрирован, инструкции отправлены на привязанную почту."}
+
+    # Отзываем все предыдущие неиспользованные токены сброса для этого пользователя
+    db.execute(
+        update(PasswordResetToken)
+        .where(
+            PasswordResetToken.user_id == u.id,
+            PasswordResetToken.used == False
+        )
+        .values(used=True)
+    )
+
     token = uuid.uuid4().hex
-    db.add(PasswordResetToken(user_id=u.id, token=token, expires_at=now_utc() + timedelta(hours=1)))
+    reset_token_entry = PasswordResetToken(
+        user_id=u.id,
+        token=token,
+        expires_at=now_utc() + timedelta(hours=1),
+        used=False
+    )
+    db.add(reset_token_entry)
     db.commit()
-    await send_email_via_mailersend(u.email, "Сброс пароля", f"Ссылка: {os.getenv('SITE_URL')}/reset-password?token={token}")
-    return {"message": "Инструкции отправлены"}
+
+    # Формируем URL для перехода
+    base_site_url = os.getenv("SITE_URL", "https://mrnikel.ru").rstrip("/")
+    reset_url = f"{base_site_url}/reset-password?token={token}"
+
+    # Красивое HTML-сообщение
+    html_content = f"""
+    <div style="font-family: Arial, sans-serif; background-color: #0f172a; padding: 32px 16px; color: #f8fafc; text-align: center;">
+      <div style="max-width: 480px; margin: 0 auto; background-color: #1e293b; border-radius: 20px; padding: 32px 24px; border: 1px solid rgba(255, 255, 255, 0.1); box-shadow: 0 20px 40px rgba(0,0,0,0.5);">
+        <h2 style="color: #34d399; margin: 0 0 16px 0; font-size: 22px;">Сброс пароля NikelPoint</h2>
+        <p style="color: #cbd5e1; font-size: 14px; line-height: 1.5; margin: 0 0 24px 0;">
+          Вы запросили восстановление пароля. Нажмите на кнопку ниже, чтобы придумать новый пароль:
+        </p>
+        <div style="margin: 0 0 24px 0;">
+          <a href="{reset_url}" target="_blank" style="background-color: #10b981; color: #ffffff; text-decoration: none; padding: 14px 28px; border-radius: 12px; font-weight: bold; font-size: 14px; display: inline-block;">
+            Установить новый пароль
+          </a>
+        </div>
+        <p style="color: #94a3b8; font-size: 12px; line-height: 1.5; margin: 0 0 16px 0; word-break: break-all;">
+          Если кнопка не открывается, скопируйте ссылку вручную:<br />
+          <a href="{reset_url}" target="_blank" style="color: #38bdf8;">{reset_url}</a>
+        </p>
+        <p style="color: #64748b; font-size: 11px; margin: 24px 0 0 0; border-top: 1px solid rgba(255,255,255,0.06); padding-top: 16px;">
+          Ссылка действует 1 час. Если вы не отправляли запрос, проигнорируйте это письмо.
+        </p>
+      </div>
+    </div>
+    """
+
+    await send_email_via_mailersend(
+        to_email=u.email,
+        subject="Восстановление доступа к аккаунту — NikelPoint",
+        html_content=html_content
+    )
+
+    masked = mask_email(u.email)
+    return {
+        "email": masked,
+        "message": f"Инструкции по восстановлению отправлены на почту {masked}"
+    }
 
 @router.post("/auth/reset-password")
 @limiter.limit("5/minute")
