@@ -17,6 +17,11 @@ class PVZ(Base):
     has_active_shift: Mapped[bool] = mapped_column(default=False)
     timezone: Mapped[str | None] = mapped_column(String(64), default="Europe/Moscow", server_default="Europe/Moscow")
     is_active: Mapped[bool] = mapped_column(default=True)
+    
+    # 👇 Новые поля индивидуальных ставок (руб/час)
+    main_rate: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    additional_rate: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
 
 class PVZSchedule(Base):

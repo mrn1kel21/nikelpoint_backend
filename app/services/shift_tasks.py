@@ -79,8 +79,19 @@ def localize_datetime(dt: datetime | None, tz_name: str | None) -> datetime | No
     return dt.astimezone(get_safe_tz(tz_name))
 
 
-def get_rate_for_role(db: Session, role: str | None) -> int:
+def get_rate_for_role(db: Session, role: str | None, pvz_id: int | None = None) -> int:
     role = role or "main_employee"
+    
+    # 1. Проверяем индивидуальную ставку конкретного ПВЗ
+    if pvz_id:
+        pvz = db.get(PVZ, pvz_id)
+        if pvz:
+            if role == "additional_employee" and pvz.additional_rate > 0:
+                return pvz.additional_rate
+            elif role != "additional_employee" and pvz.main_rate > 0:
+                return pvz.main_rate
+
+    # 2. Резервный fallback на общие настройки shift_rates
     rate_obj = db.scalar(select(ShiftRate).where(ShiftRate.role == role))
     return rate_obj.rate if rate_obj else 0
 
@@ -237,7 +248,7 @@ async def auto_close_expired_shifts():
                 s.status = "closed"
 
                 hours = max(0.0, (end_utc - s.start_time).total_seconds() / 3600.0)
-                rate = get_rate_for_role(db, s.shift_role)
+                rate = get_rate_for_role(db, s.shift_role, s.pvz_id)
                 s.income = round(hours * rate, 2)
 
                 closed_shifts_count += 1

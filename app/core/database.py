@@ -50,6 +50,8 @@ def check_and_add_application_columns():
         "ALTER TABLE notifications ADD COLUMN IF NOT EXISTS requester_id INTEGER",
         "ALTER TABLE notifications ADD COLUMN IF NOT EXISTS pvz_id INTEGER",
         "ALTER TABLE notifications ADD COLUMN IF NOT EXISTS status VARCHAR(32)",
+        "ALTER TABLE pvz ADD COLUMN IF NOT EXISTS main_rate INTEGER DEFAULT 0",
+        "ALTER TABLE pvz ADD COLUMN IF NOT EXISTS additional_rate INTEGER DEFAULT 0",
     ]
     for stmt in statements:
         try:

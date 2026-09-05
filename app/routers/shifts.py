@@ -249,7 +249,7 @@ def close_shift(
 
     # Расчет отработанных часов и дохода
     hours = max(0.0, (s.end_time - s.start_time).total_seconds() / 3600.0)
-    rate = get_rate_for_role(db, s.shift_role)
+    rate = get_rate_for_role(db, s.shift_role, s.pvz_id)
     s.income = round(hours * rate, 2)
 
     # Сохраняем расходники, рейтинг и сменщика (для основного сотрудника)
@@ -301,7 +301,7 @@ def force_close_shift(shift_id: int, bg_tasks: BackgroundTasks, u: User = Depend
     s.end_time = now_utc()
     s.status, s.rating = "forced_closed", 0.0
     hours = max(0.0, (s.end_time - s.start_time).total_seconds() / 3600.0)
-    s.income = round(hours * get_rate_for_role(db, s.shift_role), 2)
+    s.income = round(hours * get_rate_for_role(db, s.shift_role, s.pvz_id), 2)
     
     if p := db.get(PVZ, s.pvz_id):
         other_active_exists = db.scalar(select(Shift.id).where(Shift.pvz_id == p.id, Shift.status == "active", Shift.id != s.id).limit(1))
