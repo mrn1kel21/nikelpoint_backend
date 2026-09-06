@@ -21,7 +21,7 @@ from app.models.shift import Shift
 from app.models.pvz import PVZ
 from app.models.common import SeasonalPrize
 from app.schemas.user import (
-    UserOut, UpdateProfileRequest, UpdateUserRoleRequest, SeasonalPrizeOut,
+    UserOut, UpdateProfileRequest, UpdateUserRoleRequest, UpdateUserStatusRequest, SeasonalPrizeOut,
     UpdateLiteModeRequest, UpdateMenuPreferenceRequest, UpdateTimezoneRequest
 )
 from app.schemas.pvz import UpdateSelectedPvz, AssignEmployeeRequest
@@ -342,7 +342,9 @@ def get_unified_users(
     u: User = Depends(get_manager_user),
     db: Session = Depends(get_db)
 ):
-    stmt = select(User).where(User.is_active)
+    stmt = select(User)
+    if u.role not in ("owner", "admin") or scope != "all":
+        stmt = stmt.where(User.is_active)
     if scope == "managed" and u.role == "manager":
         ids = db.scalars(select(PVZ.id).where(PVZ.is_active, PVZ.manager_user_id == u.id)).all()
         if not ids: return []
@@ -384,6 +386,19 @@ def admin_update_role(data: UpdateUserRoleRequest, bg_tasks: BackgroundTasks, db
     add_notification(db, bg_tasks, u.id, "Изменение должности", f"Ваша должность изменена на: {data.role}.", "info")
     db.commit()
     return {"success": True, "role": u.role}
+
+@router.put("/admin/update_status")
+def admin_update_status(data: UpdateUserStatusRequest, bg_tasks: BackgroundTasks, db: Session = Depends(get_db), adm: str = Depends(get_current_admin)):
+    u = get_or_404(db, User, data.user_id)
+    u.is_active = data.is_active
+    message = (
+        "Вы снова допущены к работе."
+        if data.is_active
+        else "Вы отстранены от работы. За подробной информацией обратитесь к вышестоящему руководству."
+    )
+    add_notification(db, bg_tasks, u.id, "Статус аккаунта изменён", message, "info")
+    db.commit()
+    return {"success": True, "is_active": u.is_active}
 
 @router.post("/admin/assign_employee")
 def admin_assign_employee(data: AssignEmployeeRequest, bg_tasks: BackgroundTasks, db: Session = Depends(get_db), adm: str = Depends(get_current_admin)): 

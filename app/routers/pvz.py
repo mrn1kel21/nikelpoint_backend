@@ -36,8 +36,12 @@ def get_client_ip(req: Request) -> str:
 
 @router.get("/pvz", response_model=list[PVZOut])
 def get_pvz_list(db: Session = Depends(get_db), u: User = Depends(get_current_user)):
-    """Получение списка активных ПВЗ с учетом роли, назначений и временного доступа."""
-    stmt = select(PVZ).where(PVZ.is_active == True)
+    """Получение ПВЗ с учетом роли, назначений и временного доступа."""
+    stmt = select(PVZ)
+
+    # Админская страница должна видеть отключённые ПВЗ, чтобы их можно было вернуть.
+    if u.role not in ("owner", "admin"):
+        stmt = stmt.where(PVZ.is_active == True)
 
     if u.role == "manager":
         stmt = stmt.where(PVZ.manager_user_id == u.id)

@@ -75,6 +75,10 @@ class UpdateUserRoleRequest(BaseSchema):
             raise ValueError("Недопустимая роль")
         return role
 
+class UpdateUserStatusRequest(BaseSchema):
+    user_id: int
+    is_active: bool
+
 class UpdateLiteModeRequest(BaseSchema):
     lite_mode: bool
 
