@@ -4,7 +4,7 @@ import re
 import traceback
 from typing import Literal, List
 from datetime import timedelta
-from fastapi import APIRouter, Depends, HTTPException, File, UploadFile, BackgroundTasks, Response, Query
+from fastapi import APIRouter, Depends, HTTPException, File, UploadFile, BackgroundTasks, Response, Query, Request
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
@@ -27,6 +27,7 @@ from app.schemas.user import (
 from app.schemas.pvz import UpdateSelectedPvz, AssignEmployeeRequest
 from app.services.telegram import upload_avatar_to_telegram, delete_telegram_message, file_url
 from app.services.push import add_notification
+from app.services.ip_timezone import get_timezone_from_ip
 from app.core.config import validate_file, UPLOAD_DIR
 
 router = APIRouter(tags=["Users"])
@@ -180,7 +181,7 @@ def get_user_avatar(
 
 @router.post("/auth/avatar", response_model=UserOut)
 async def upload_avatar(
-    file: UploadFile = File(...), 
+    file: UploadFile = File(...),  # 👈 Бэкенд ждёт поле с именем "file"!
     u: User = Depends(get_current_user), 
     db: Session = Depends(get_db)
 ):
@@ -295,7 +296,11 @@ async def delete_avatar(u: User = Depends(get_current_user), db: Session = Depen
 
 
 @router.get("/auth/me", response_model=UserOut)
-def auth_me(u: User = Depends(get_current_user), db: Session = Depends(get_db)):
+async def auth_me(request: Request, u: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    detected_timezone = await get_timezone_from_ip(request)
+    if detected_timezone and detected_timezone != u.timezone:
+        u.timezone = detected_timezone
+        db.commit()
     return fetch_users_with_stats(db, [u])[0]
 
 @router.put("/auth/profile", response_model=UserOut)

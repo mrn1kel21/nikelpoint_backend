@@ -41,6 +41,7 @@ from app.services.telegram import (
 from app.services.email import send_email_via_mailersend
 from app.services.push import add_notification
 from app.services.shift_tasks import get_safe_tz
+from app.services.ip_timezone import get_timezone_from_ip
 from app.routers.users import fetch_users_with_stats
 from max_bot.bot import process_bot_started, process_callback, process_message
 
@@ -169,12 +170,13 @@ async def register(
     pin_hash = await hash_password_async(pin_code.strip()) if pin_code and pin_code.strip() else None
     is_verified = bool(google_id or mailru_id or yandex_id or vk_id)
         
+    detected_timezone = await get_timezone_from_ip(request)
     u = User(
         login=clean_login, email=clean_email, password_hash=p_hash, pin_code_hash=pin_hash,
         full_name=full_name.strip(), phone=phone_clean, birth_date=birth_date.strip(),
         address=address.strip(), bank_name=bank_name.strip(), card_number=card_clean,
         yandex_id=yandex_id, telegram_id=telegram_id, google_id=google_id, mailru_id=mailru_id,
-        vk_id=vk_id, max_id=max_id, is_email_verified=is_verified, timezone=timezone,
+        vk_id=vk_id, max_id=max_id, is_email_verified=is_verified, timezone=detected_timezone or timezone,
         passport_path="", registration_path="", inn_path="", snils_path=""
     )
     u = save_obj(db, u)
@@ -200,6 +202,11 @@ async def login(request: Request, data: LoginRequest, db: Session = Depends(get_
     u = db.scalar(select(User).where((User.login == data.login) | (User.email == data.login.lower())))
     if not u or not u.password_hash or not await verify_password_async(data.password, u.password_hash):
         raise HTTPException(401, "Неверные данные")
+
+    detected_timezone = await get_timezone_from_ip(request)
+    if detected_timezone and detected_timezone != u.timezone:
+        u.timezone = detected_timezone
+        db.commit()
         
     tok, jti, exp = create_refresh_token(str(u.id), timedelta(days=30))
     save_obj(db, RefreshToken(user_id=u.id, token_jti=jti, expires_at=exp))
