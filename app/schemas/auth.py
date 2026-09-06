@@ -15,6 +15,9 @@ class AdminLoginRequest(BaseSchema):
     username: str
     password: str
 
+class AdminDocumentAccessRequest(BaseSchema):
+    password: str
+
 class VerifyPinRequest(BaseSchema):
     pin_code: str
 

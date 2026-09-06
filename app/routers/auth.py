@@ -21,7 +21,7 @@ from app.core.limiter import limiter
 from app.core.database import get_db, save_obj, get_or_404
 from app.core.security import (
     hash_password_async, verify_password_async, create_access_token, create_refresh_token,
-    decode_token, get_current_user, tg_guard, now_utc
+    decode_token, get_current_user, get_current_admin, tg_guard, now_utc
 )
 from app.models.user import User, RefreshToken, PasswordResetToken, MaxAuthSession, UserBiometric
 from app.models.shift import Shift
@@ -32,7 +32,8 @@ from app.schemas.auth import (
     RequestResetRequest, ResetPasswordRequest, TelegramBindRequest, TelegramMobileLoginRequest,
     TelegramMobileBindRequest, MaxBindRequest, MaxBindPhoneRequest, MaxAssociateRequest,
     WebAuthnRegisterVerifyRequest, WebAuthnLoginVerifyRequest, OAuthLoginRequest, VkBindRequest,
-    VkMobileBindRequest, VkMobileLoginRequest, YandexBindRequest, YandexMobileBindRequest, YandexMobileLoginRequest
+    VkMobileBindRequest, VkMobileLoginRequest, YandexBindRequest, YandexMobileBindRequest, YandexMobileLoginRequest,
+    AdminDocumentAccessRequest
 )
 from app.schemas.user import UserOut, UpdateTimezoneRequest
 from app.services.telegram import (
@@ -729,6 +730,14 @@ async def admin_login(request: Request, data: AdminLoginRequest):
     is_valid = await verify_password_async(data.password, ADMIN_PASSWORD) if ADMIN_PASSWORD.startswith(("$2a$", "$2b$")) else hmac.compare_digest(data.password, ADMIN_PASSWORD)
     if data.username != ADMIN_USERNAME or not is_valid: raise HTTPException(401, "Неверный логин/пароль")
     return TokenResponse(access_token=create_access_token(ADMIN_USERNAME, timedelta(minutes=ADMIN_TOKEN_EXPIRE), role="admin"))
+
+@router.post("/admin/verify-document-password")
+@limiter.limit("5/minute")
+async def verify_document_password(request: Request, data: AdminDocumentAccessRequest, _: str = Depends(get_current_admin)):
+    is_valid = await verify_password_async(data.password, ADMIN_PASSWORD) if ADMIN_PASSWORD.startswith(("$2a$", "$2b$")) else hmac.compare_digest(data.password, ADMIN_PASSWORD)
+    if not is_valid:
+        raise HTTPException(401, "Неверный пароль")
+    return {"status": "ok"}
 
 # --- TELEGRAM БОТ РУЧКИ ---
 
