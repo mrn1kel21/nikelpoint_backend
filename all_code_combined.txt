@@ -41,6 +41,7 @@
             📄 __init__.py
         📁 services/
             📄 email.py
+            📄 ip_timezone.py
             📄 max_bot.py
             📄 push.py
             📄 shift_tasks.py
@@ -579,6 +580,8 @@ def check_and_add_application_columns():
         "ALTER TABLE notifications ADD COLUMN IF NOT EXISTS requester_id INTEGER",
         "ALTER TABLE notifications ADD COLUMN IF NOT EXISTS pvz_id INTEGER",
         "ALTER TABLE notifications ADD COLUMN IF NOT EXISTS status VARCHAR(32)",
+        "ALTER TABLE pvz ADD COLUMN IF NOT EXISTS main_rate INTEGER DEFAULT 0",
+        "ALTER TABLE pvz ADD COLUMN IF NOT EXISTS additional_rate INTEGER DEFAULT 0",
     ]
     for stmt in statements:
         try:
@@ -851,6 +854,11 @@ class PVZ(Base):
     has_active_shift: Mapped[bool] = mapped_column(default=False)
     timezone: Mapped[str | None] = mapped_column(String(64), default="Europe/Moscow", server_default="Europe/Moscow")
     is_active: Mapped[bool] = mapped_column(default=True)
+    
+    # 👇 Новые поля индивидуальных ставок (руб/час)
+    main_rate: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    additional_rate: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
 
 class PVZSchedule(Base):
@@ -1070,7 +1078,7 @@ from typing import Literal
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request, Form, File, UploadFile, Query, Header
 from fastapi.responses import HTMLResponse
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from app.core.config import (
@@ -1082,7 +1090,7 @@ from app.core.limiter import limiter
 from app.core.database import get_db, save_obj, get_or_404
 from app.core.security import (
     hash_password_async, verify_password_async, create_access_token, create_refresh_token,
-    decode_token, get_current_user, tg_guard, now_utc
+    decode_token, get_current_user, get_current_admin, tg_guard, now_utc
 )
 from app.models.user import User, RefreshToken, PasswordResetToken, MaxAuthSession, UserBiometric
 from app.models.shift import Shift
@@ -1093,7 +1101,8 @@ from app.schemas.auth import (
     RequestResetRequest, ResetPasswordRequest, TelegramBindRequest, TelegramMobileLoginRequest,
     TelegramMobileBindRequest, MaxBindRequest, MaxBindPhoneRequest, MaxAssociateRequest,
     WebAuthnRegisterVerifyRequest, WebAuthnLoginVerifyRequest, OAuthLoginRequest, VkBindRequest,
-    VkMobileBindRequest, VkMobileLoginRequest, YandexBindRequest, YandexMobileBindRequest, YandexMobileLoginRequest
+    VkMobileBindRequest, VkMobileLoginRequest, YandexBindRequest, YandexMobileBindRequest, YandexMobileLoginRequest,
+    AdminDocumentAccessRequest
 )
 from app.schemas.user import UserOut, UpdateTimezoneRequest
 from app.services.telegram import (
@@ -1102,11 +1111,34 @@ from app.services.telegram import (
 from app.services.email import send_email_via_mailersend
 from app.services.push import add_notification
 from app.services.shift_tasks import get_safe_tz
+from app.services.ip_timezone import get_timezone_from_ip
 from app.routers.users import fetch_users_with_stats
 from max_bot.bot import process_bot_started, process_callback, process_message
 
 router = APIRouter(tags=["Auth"])
 
+def normalize_ru_phone(raw_phone: str) -> str:
+    """Приводит номер телефона РФ к единому формату: 7XXXXXXXXXX."""
+    digits = re.sub(r"\D", "", raw_phone or "")
+    if len(digits) == 11 and digits.startswith("8"):
+        return "7" + digits[1:]
+    if len(digits) == 10 and digits.startswith("9"):
+        return "7" + digits
+    return digits
+
+
+def mask_email(email: str | None) -> str:
+    """Маскирует email для безопасного отображения в UI (напр., iv***v@gmail.com)."""
+    if not email or "@" not in email:
+        return ""
+    name, domain = email.split("@", 1)
+    if len(name) <= 2:
+        masked_name = name[0] + "***"
+    elif len(name) <= 4:
+        masked_name = name[0] + "***" + name[-1]
+    else:
+        masked_name = name[:2] + "***" + name[-1]
+    return f"{masked_name}@{domain}"
 
 # --- ВСПОМОГАТЕЛЬНЫЙ МЕТОД ЯНДЕКС ID ---
 
@@ -1208,12 +1240,13 @@ async def register(
     pin_hash = await hash_password_async(pin_code.strip()) if pin_code and pin_code.strip() else None
     is_verified = bool(google_id or mailru_id or yandex_id or vk_id)
         
+    detected_timezone = await get_timezone_from_ip(request)
     u = User(
         login=clean_login, email=clean_email, password_hash=p_hash, pin_code_hash=pin_hash,
         full_name=full_name.strip(), phone=phone_clean, birth_date=birth_date.strip(),
         address=address.strip(), bank_name=bank_name.strip(), card_number=card_clean,
         yandex_id=yandex_id, telegram_id=telegram_id, google_id=google_id, mailru_id=mailru_id,
-        vk_id=vk_id, max_id=max_id, is_email_verified=is_verified, timezone=timezone,
+        vk_id=vk_id, max_id=max_id, is_email_verified=is_verified, timezone=detected_timezone or timezone,
         passport_path="", registration_path="", inn_path="", snils_path=""
     )
     u = save_obj(db, u)
@@ -1239,6 +1272,11 @@ async def login(request: Request, data: LoginRequest, db: Session = Depends(get_
     u = db.scalar(select(User).where((User.login == data.login) | (User.email == data.login.lower())))
     if not u or not u.password_hash or not await verify_password_async(data.password, u.password_hash):
         raise HTTPException(401, "Неверные данные")
+
+    detected_timezone = await get_timezone_from_ip(request)
+    if detected_timezone and detected_timezone != u.timezone:
+        u.timezone = detected_timezone
+        db.commit()
         
     tok, jti, exp = create_refresh_token(str(u.id), timedelta(days=30))
     save_obj(db, RefreshToken(user_id=u.id, token_jti=jti, expires_at=exp))
@@ -1660,14 +1698,90 @@ def verify_email_code(data: VerifyCodeRequest, db: Session = Depends(get_db)):
 
 @router.post("/auth/forgot-password")
 @limiter.limit("3/minute")
-async def forgot_password(request: Request, data: RequestResetRequest, db: Session = Depends(get_db)):
-    u = db.scalar(select(User).where(User.phone == re.sub(r"\D", "", data.phone)))
-    if not u: return {"message": "Запрос обработан"}
+async def forgot_password(
+    request: Request,
+    data: RequestResetRequest,
+    db: Session = Depends(get_db)
+):
+    phone_digits = normalize_ru_phone(data.phone)
+    if not phone_digits or len(phone_digits) < 10:
+        return {"message": "Запрос принят. Если номер зарегистрирован, инструкции отправлены на привязанную почту."}
+
+    # Поиск с поддержкой как 7XXXXXXXXXX, так и возможного 10-значного формата в БД
+    search_candidates = [phone_digits]
+    if phone_digits.startswith("7") and len(phone_digits) == 11:
+        search_candidates.append(phone_digits[1:])  # 9XXXXXXXXX
+
+    u = db.scalar(
+        select(User).where(
+            User.phone.in_(search_candidates),
+            User.is_active == True
+        )
+    )
+
+    # Если пользователь не найден — возвращаем 200 без утечки данных
+    if not u or not u.email:
+        return {"message": "Запрос принят. Если номер зарегистрирован, инструкции отправлены на привязанную почту."}
+
+    # Отзываем все предыдущие неиспользованные токены сброса для этого пользователя
+    db.execute(
+        update(PasswordResetToken)
+        .where(
+            PasswordResetToken.user_id == u.id,
+            PasswordResetToken.used == False
+        )
+        .values(used=True)
+    )
+
     token = uuid.uuid4().hex
-    db.add(PasswordResetToken(user_id=u.id, token=token, expires_at=now_utc() + timedelta(hours=1)))
+    reset_token_entry = PasswordResetToken(
+        user_id=u.id,
+        token=token,
+        expires_at=now_utc() + timedelta(hours=1),
+        used=False
+    )
+    db.add(reset_token_entry)
     db.commit()
-    await send_email_via_mailersend(u.email, "Сброс пароля", f"Ссылка: {os.getenv('SITE_URL')}/reset-password?token={token}")
-    return {"message": "Инструкции отправлены"}
+
+    # Формируем URL для перехода
+    base_site_url = os.getenv("SITE_URL", "https://mrnikel.ru").rstrip("/")
+    reset_url = f"{base_site_url}/reset-password?token={token}"
+
+    # Красивое HTML-сообщение
+    html_content = f"""
+    <div style="font-family: Arial, sans-serif; background-color: #0f172a; padding: 32px 16px; color: #f8fafc; text-align: center;">
+      <div style="max-width: 480px; margin: 0 auto; background-color: #1e293b; border-radius: 20px; padding: 32px 24px; border: 1px solid rgba(255, 255, 255, 0.1); box-shadow: 0 20px 40px rgba(0,0,0,0.5);">
+        <h2 style="color: #34d399; margin: 0 0 16px 0; font-size: 22px;">Сброс пароля NikelPoint</h2>
+        <p style="color: #cbd5e1; font-size: 14px; line-height: 1.5; margin: 0 0 24px 0;">
+          Вы запросили восстановление пароля. Нажмите на кнопку ниже, чтобы придумать новый пароль:
+        </p>
+        <div style="margin: 0 0 24px 0;">
+          <a href="{reset_url}" target="_blank" style="background-color: #10b981; color: #ffffff; text-decoration: none; padding: 14px 28px; border-radius: 12px; font-weight: bold; font-size: 14px; display: inline-block;">
+            Установить новый пароль
+          </a>
+        </div>
+        <p style="color: #94a3b8; font-size: 12px; line-height: 1.5; margin: 0 0 16px 0; word-break: break-all;">
+          Если кнопка не открывается, скопируйте ссылку вручную:<br />
+          <a href="{reset_url}" target="_blank" style="color: #38bdf8;">{reset_url}</a>
+        </p>
+        <p style="color: #64748b; font-size: 11px; margin: 24px 0 0 0; border-top: 1px solid rgba(255,255,255,0.06); padding-top: 16px;">
+          Ссылка действует 1 час. Если вы не отправляли запрос, проигнорируйте это письмо.
+        </p>
+      </div>
+    </div>
+    """
+
+    await send_email_via_mailersend(
+        to_email=u.email,
+        subject="Восстановление доступа к аккаунту — NikelPoint",
+        html_content=html_content
+    )
+
+    masked = mask_email(u.email)
+    return {
+        "email": masked,
+        "message": f"Инструкции по восстановлению отправлены на почту {masked}"
+    }
 
 @router.post("/auth/reset-password")
 @limiter.limit("5/minute")
@@ -1685,6 +1799,14 @@ async def admin_login(request: Request, data: AdminLoginRequest):
     is_valid = await verify_password_async(data.password, ADMIN_PASSWORD) if ADMIN_PASSWORD.startswith(("$2a$", "$2b$")) else hmac.compare_digest(data.password, ADMIN_PASSWORD)
     if data.username != ADMIN_USERNAME or not is_valid: raise HTTPException(401, "Неверный логин/пароль")
     return TokenResponse(access_token=create_access_token(ADMIN_USERNAME, timedelta(minutes=ADMIN_TOKEN_EXPIRE), role="admin"))
+
+@router.post("/admin/verify-document-password")
+@limiter.limit("5/minute")
+async def verify_document_password(request: Request, data: AdminDocumentAccessRequest, _: str = Depends(get_current_admin)):
+    is_valid = await verify_password_async(data.password, ADMIN_PASSWORD) if ADMIN_PASSWORD.startswith(("$2a$", "$2b$")) else hmac.compare_digest(data.password, ADMIN_PASSWORD)
+    if not is_valid:
+        raise HTTPException(401, "Неверный пароль")
+    return {"status": "ok"}
 
 # --- TELEGRAM БОТ РУЧКИ ---
 
@@ -2888,8 +3010,12 @@ def get_client_ip(req: Request) -> str:
 
 @router.get("/pvz", response_model=list[PVZOut])
 def get_pvz_list(db: Session = Depends(get_db), u: User = Depends(get_current_user)):
-    """Получение списка активных ПВЗ с учетом роли, назначений и временного доступа."""
-    stmt = select(PVZ).where(PVZ.is_active == True)
+    """Получение ПВЗ с учетом роли, назначений и временного доступа."""
+    stmt = select(PVZ)
+
+    # Админская страница должна видеть отключённые ПВЗ, чтобы их можно было вернуть.
+    if u.role not in ("owner", "admin"):
+        stmt = stmt.where(PVZ.is_active == True)
 
     if u.role == "manager":
         stmt = stmt.where(PVZ.manager_user_id == u.id)
@@ -3442,7 +3568,7 @@ def close_shift(
 
     # Расчет отработанных часов и дохода
     hours = max(0.0, (s.end_time - s.start_time).total_seconds() / 3600.0)
-    rate = get_rate_for_role(db, s.shift_role)
+    rate = get_rate_for_role(db, s.shift_role, s.pvz_id)
     s.income = round(hours * rate, 2)
 
     # Сохраняем расходники, рейтинг и сменщика (для основного сотрудника)
@@ -3494,7 +3620,7 @@ def force_close_shift(shift_id: int, bg_tasks: BackgroundTasks, u: User = Depend
     s.end_time = now_utc()
     s.status, s.rating = "forced_closed", 0.0
     hours = max(0.0, (s.end_time - s.start_time).total_seconds() / 3600.0)
-    s.income = round(hours * get_rate_for_role(db, s.shift_role), 2)
+    s.income = round(hours * get_rate_for_role(db, s.shift_role, s.pvz_id), 2)
     
     if p := db.get(PVZ, s.pvz_id):
         other_active_exists = db.scalar(select(Shift.id).where(Shift.pvz_id == p.id, Shift.status == "active", Shift.id != s.id).limit(1))
@@ -3670,7 +3796,7 @@ import re
 import traceback
 from typing import Literal, List
 from datetime import timedelta
-from fastapi import APIRouter, Depends, HTTPException, File, UploadFile, BackgroundTasks, Response, Query
+from fastapi import APIRouter, Depends, HTTPException, File, UploadFile, BackgroundTasks, Response, Query, Request
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
@@ -3687,12 +3813,13 @@ from app.models.shift import Shift
 from app.models.pvz import PVZ
 from app.models.common import SeasonalPrize
 from app.schemas.user import (
-    UserOut, UpdateProfileRequest, UpdateUserRoleRequest, SeasonalPrizeOut,
+    UserOut, UpdateProfileRequest, UpdateUserRoleRequest, UpdateUserStatusRequest, SeasonalPrizeOut,
     UpdateLiteModeRequest, UpdateMenuPreferenceRequest, UpdateTimezoneRequest
 )
 from app.schemas.pvz import UpdateSelectedPvz, AssignEmployeeRequest
 from app.services.telegram import upload_avatar_to_telegram, delete_telegram_message, file_url
 from app.services.push import add_notification
+from app.services.ip_timezone import get_timezone_from_ip
 from app.core.config import validate_file, UPLOAD_DIR
 
 router = APIRouter(tags=["Users"])
@@ -3846,7 +3973,7 @@ def get_user_avatar(
 
 @router.post("/auth/avatar", response_model=UserOut)
 async def upload_avatar(
-    file: UploadFile = File(...), 
+    file: UploadFile = File(...),  # 👈 Бэкенд ждёт поле с именем "file"!
     u: User = Depends(get_current_user), 
     db: Session = Depends(get_db)
 ):
@@ -3961,7 +4088,11 @@ async def delete_avatar(u: User = Depends(get_current_user), db: Session = Depen
 
 
 @router.get("/auth/me", response_model=UserOut)
-def auth_me(u: User = Depends(get_current_user), db: Session = Depends(get_db)):
+async def auth_me(request: Request, u: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    detected_timezone = await get_timezone_from_ip(request)
+    if detected_timezone and detected_timezone != u.timezone:
+        u.timezone = detected_timezone
+        db.commit()
     return fetch_users_with_stats(db, [u])[0]
 
 @router.put("/auth/profile", response_model=UserOut)
@@ -4003,7 +4134,9 @@ def get_unified_users(
     u: User = Depends(get_manager_user),
     db: Session = Depends(get_db)
 ):
-    stmt = select(User).where(User.is_active)
+    stmt = select(User)
+    if u.role not in ("owner", "admin") or scope != "all":
+        stmt = stmt.where(User.is_active)
     if scope == "managed" and u.role == "manager":
         ids = db.scalars(select(PVZ.id).where(PVZ.is_active, PVZ.manager_user_id == u.id)).all()
         if not ids: return []
@@ -4045,6 +4178,19 @@ def admin_update_role(data: UpdateUserRoleRequest, bg_tasks: BackgroundTasks, db
     add_notification(db, bg_tasks, u.id, "Изменение должности", f"Ваша должность изменена на: {data.role}.", "info")
     db.commit()
     return {"success": True, "role": u.role}
+
+@router.put("/admin/update_status")
+def admin_update_status(data: UpdateUserStatusRequest, bg_tasks: BackgroundTasks, db: Session = Depends(get_db), adm: str = Depends(get_current_admin)):
+    u = get_or_404(db, User, data.user_id)
+    u.is_active = data.is_active
+    message = (
+        "Вы снова допущены к работе."
+        if data.is_active
+        else "Вы отстранены от работы. За подробной информацией обратитесь к вышестоящему руководству."
+    )
+    add_notification(db, bg_tasks, u.id, "Статус аккаунта изменён", message, "info")
+    db.commit()
+    return {"success": True, "is_active": u.is_active}
 
 @router.post("/admin/assign_employee")
 def admin_assign_employee(data: AssignEmployeeRequest, bg_tasks: BackgroundTasks, db: Session = Depends(get_db), adm: str = Depends(get_current_admin)): 
@@ -4111,6 +4257,9 @@ class LoginRequest(BaseSchema):
 
 class AdminLoginRequest(BaseSchema):
     username: str
+    password: str
+
+class AdminDocumentAccessRequest(BaseSchema):
     password: str
 
 class VerifyPinRequest(BaseSchema):
@@ -4303,6 +4452,7 @@ FILE: app\schemas\pvz.py
 
 from datetime import datetime
 from typing import Dict, Any
+from pydantic import Field
 from app.schemas.base import BaseSchema
 
 class PVZOut(BaseSchema):
@@ -4315,6 +4465,9 @@ class PVZOut(BaseSchema):
     has_active_shift: bool
     is_active: bool
     created_at: datetime
+    # 👇 Добавляем в ответ
+    main_rate: int = 0
+    additional_rate: int = 0
 
 class CreatePVZRequest(BaseSchema):
     name: str
@@ -4322,6 +4475,9 @@ class CreatePVZRequest(BaseSchema):
     allowed_ips: str | None = None
     manager_user_id: int | None = None
     timezone: str | None = "Europe/Moscow"
+    # 👇 Обязательные ставки при создании нового ПВЗ
+    main_rate: int = Field(..., ge=0, description="Ставка основного сотрудника (₽/час)")
+    additional_rate: int = Field(..., ge=0, description="Ставка дополнительного сотрудника (₽/час)")
 
 class UpdatePVZRequest(BaseSchema):
     name: str | None = None
@@ -4331,6 +4487,9 @@ class UpdatePVZRequest(BaseSchema):
     has_active_shift: bool | None = None
     timezone: str | None = None
     is_active: bool | None = None
+    # 👇 Возможность изменить ставки в настройках ПВЗ
+    main_rate: int | None = Field(None, ge=0)
+    additional_rate: int | None = Field(None, ge=0)
 
 class UpdateSelectedPvz(BaseSchema):
     pvz_id: int | None = None
@@ -4493,6 +4652,10 @@ class UpdateUserRoleRequest(BaseSchema):
             raise ValueError("Недопустимая роль")
         return role
 
+class UpdateUserStatusRequest(BaseSchema):
+    user_id: int
+    is_active: bool
+
 class UpdateLiteModeRequest(BaseSchema):
     lite_mode: bool
 
@@ -4559,6 +4722,52 @@ async def send_email_via_mailersend(to_email: str, subject: str, html_content: s
         return res.status_code in (200, 201, 202)
     except Exception:
         return False
+
+================================================================================
+FILE: app\services\ip_timezone.py
+================================================================================
+
+from __future__ import annotations
+
+import ipaddress
+
+import httpx
+from fastapi import Request
+
+
+def get_client_ip(request: Request) -> str | None:
+    forwarded = request.headers.get("x-forwarded-for", "")
+    candidate = forwarded.split(",")[0].strip() if forwarded else (request.client.host if request.client else "")
+    if not candidate:
+        return None
+
+    try:
+        address = ipaddress.ip_address(candidate)
+    except ValueError:
+        return None
+
+    if address.is_private or address.is_loopback or address.is_reserved or address.is_unspecified:
+        return None
+    return candidate
+
+
+async def get_timezone_from_ip(request: Request) -> str | None:
+    client_ip = get_client_ip(request)
+    if not client_ip:
+        return None
+
+    try:
+        async with httpx.AsyncClient(timeout=3.0) as client:
+            response = await client.get(f"https://ipapi.co/{client_ip}/timezone/")
+        if response.is_success:
+            timezone_name = response.text.strip()
+            if timezone_name and len(timezone_name) <= 64 and "/" in timezone_name:
+                return timezone_name
+    except (httpx.HTTPError, ValueError):
+        pass
+
+    return None
+
 
 ================================================================================
 FILE: app\services\max_bot.py
@@ -4810,8 +5019,19 @@ def localize_datetime(dt: datetime | None, tz_name: str | None) -> datetime | No
     return dt.astimezone(get_safe_tz(tz_name))
 
 
-def get_rate_for_role(db: Session, role: str | None) -> int:
+def get_rate_for_role(db: Session, role: str | None, pvz_id: int | None = None) -> int:
     role = role or "main_employee"
+    
+    # 1. Проверяем индивидуальную ставку конкретного ПВЗ
+    if pvz_id:
+        pvz = db.get(PVZ, pvz_id)
+        if pvz:
+            if role == "additional_employee" and pvz.additional_rate > 0:
+                return pvz.additional_rate
+            elif role != "additional_employee" and pvz.main_rate > 0:
+                return pvz.main_rate
+
+    # 2. Резервный fallback на общие настройки shift_rates
     rate_obj = db.scalar(select(ShiftRate).where(ShiftRate.role == role))
     return rate_obj.rate if rate_obj else 0
 
@@ -4968,7 +5188,7 @@ async def auto_close_expired_shifts():
                 s.status = "closed"
 
                 hours = max(0.0, (end_utc - s.start_time).total_seconds() / 3600.0)
-                rate = get_rate_for_role(db, s.shift_role)
+                rate = get_rate_for_role(db, s.shift_role, s.pvz_id)
                 s.income = round(hours * rate, 2)
 
                 closed_shifts_count += 1
