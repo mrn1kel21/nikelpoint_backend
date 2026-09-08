@@ -294,29 +294,79 @@ def close_shift(
     return saved
 
 @router.post("/shift/force-close/{shift_id}", response_model=ShiftOut)
-def force_close_shift(shift_id: int, bg_tasks: BackgroundTasks, u: User = Depends(get_manager_user), db: Session = Depends(get_db)):
-    s = get_or_404(db, Shift, shift_id)
-    if s.status == "closed":
-        raise HTTPException(400, "Смена закрыта")
-    s.end_time = now_utc()
-    s.status, s.rating = "forced_closed", 0.0
-    hours = max(0.0, (s.end_time - s.start_time).total_seconds() / 3600.0)
-    s.income = round(hours * get_rate_for_role(db, s.shift_role, s.pvz_id), 2)
+@router.post("/shifts/{shift_id}/force-close", response_model=ShiftOut)
+def force_close_shift(
+    shift_id: int,
+    bg_tasks: BackgroundTasks,
+    u: User = Depends(get_manager_user),
+    db: Session = Depends(get_db)
+):
+    """Принудительное закрытие рабочей смены руководителем ПВЗ или администратором."""
+    s = get_or_404(db, Shift, shift_id, "Смена не найдена")
     
+    if s.status in ("closed", "forced_closed"):
+        raise HTTPException(400, "Смена уже завершена")
+
+    # Проверка прав: менеджер может закрывать смены только на своих ПВЗ
+    if u.role == "manager":
+        pvz = db.get(PVZ, s.pvz_id)
+        if not pvz or pvz.manager_user_id != u.id:
+            raise HTTPException(403, "Вы можете завершать смены только на своих управляемых ПВЗ")
+
+    s.end_time = now_utc()
+    s.status = "forced_closed"
+    s.rating = 0.0
+
+    # Расчет отработанных часов и дохода
+    hours = max(0.0, (s.end_time - s.start_time).total_seconds() / 3600.0)
+    rate = get_rate_for_role(db, s.shift_role, s.pvz_id)
+    s.income = round(hours * rate, 2)
+    
+    # Пересчет статуса активности ПВЗ
     if p := db.get(PVZ, s.pvz_id):
-        other_active_exists = db.scalar(select(Shift.id).where(Shift.pvz_id == p.id, Shift.status == "active", Shift.id != s.id).limit(1))
+        other_active_exists = db.scalar(
+            select(Shift.id).where(
+                Shift.pvz_id == p.id,
+                Shift.status == "active",
+                Shift.id != s.id
+            ).limit(1)
+        )
         p.has_active_shift = bool(other_active_exists)
         broadcast_pvz_shift_status(p.id, p.has_active_shift)
         
-    add_notification(db, bg_tasks, s.user_id, "Смена закрыта принудительно", f"Ваша смена на ПВЗ «{s.pvz_name}» была закрыта.", "error")
+    add_notification(
+        db, bg_tasks, s.user_id,
+        "Смена закрыта принудительно",
+        f"Ваша смена на ПВЗ «{s.pvz_name}» была завершена руководителем. Начислено: {s.income:,.2f} ₽".replace(",", " "),
+        "error"
+    )
+
     saved = save_obj(db, s)
     broadcast_data_update("leaderboard_updated")
     broadcast_data_update("shifts_updated")
     return saved
 
 @router.get("/shift/active")
+@router.get("/shifts/active")
 def get_active_shifts(u: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    return db.scalars(select(Shift).where(Shift.status == "active").order_by(Shift.start_time.desc())).all()
+    """
+    Возвращает список реально открытых в данный момент смен.
+    Менеджер видит только смены своих ПВЗ; администраторы и собственники — все.
+    """
+    stmt = select(Shift).where(Shift.status == "active")
+
+    if u.role == "manager":
+        managed_pvz_ids = db.scalars(
+            select(PVZ.id).where(PVZ.manager_user_id == u.id, PVZ.is_active == True)
+        ).all()
+        if not managed_pvz_ids:
+            return []
+        stmt = stmt.where(Shift.pvz_id.in_(managed_pvz_ids))
+    elif u.role not in ("owner", "admin"):
+        # Обычный сотрудник видит только свою активную смену
+        stmt = stmt.where(Shift.user_id == u.id)
+
+    return db.scalars(stmt.order_by(Shift.start_time.desc())).all()
 
 @router.get("/shift/active/{pvz_id}")
 def get_active_shift_for_pvz(pvz_id: int, u: User = Depends(get_current_user), db: Session = Depends(get_db)):
