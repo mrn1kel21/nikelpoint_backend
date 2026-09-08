@@ -3,6 +3,7 @@
 # ================================================================================
 
 import os
+import re
 from datetime import datetime, timezone
 from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks, Query
@@ -479,23 +480,76 @@ def unified_manual_shift(
     return s
 
 @router.delete("/shifts/{s_id}")
+@router.delete("/shift/{s_id}")
 def unified_delete_shift(
-    s_id: int, 
+    s_id: str, 
     bg_tasks: BackgroundTasks, 
     u: User = Depends(get_manager_user), 
     db: Session = Depends(get_db)
 ):
-    s = get_or_404(db, Shift, s_id)
-    if u.role == "manager":
-        pvz = db.get(PVZ, s.pvz_id)
-        if not pvz or pvz.manager_user_id != u.id:
-            raise HTTPException(403, "Вы можете удалять смены только своих сотрудников")
-    add_notification(db, bg_tasks, s.user_id, "Смена удалена", f"Смена на ПВЗ «{s.pvz_name}» удалена.", "error")
+    """Универсальное и безопасное удаление смены без ошибок валидации ID."""
+    # Извлекаем только цифры из ID (поддерживает и 42, и "shift-42")
+    clean_id = re.sub(r"\D", "", str(s_id))
+    if not clean_id:
+        raise HTTPException(status_code=400, detail="Некорректный идентификатор смены")
+    shift_id = int(clean_id)
+
+    s = get_or_404(db, Shift, shift_id, "Смена не найдена")
+
+    # Проверка прав доступа для руководителя
+    if u.role == "manager" and s.user_id != u.id:
+        managed_pvz_ids = set(db.scalars(
+            select(PVZ.id).where(PVZ.manager_user_id == u.id)
+        ).all())
+        
+        if s.pvz_id not in managed_pvz_ids:
+            target_user = db.get(User, s.user_id)
+            target_pvz_ids = set(target_user.assigned_pvz_ids or []) if target_user else set()
+            if not target_pvz_ids.intersection(managed_pvz_ids):
+                raise HTTPException(status_code=403, detail="Вы можете удалять смены только своих сотрудников")
+
+    # 1. Отвязываем штрафы и файлы через text() (без желтых предупреждений и лишних импортов)
+    db.execute(
+        text("UPDATE standalone_fines SET shift_id = NULL WHERE shift_id = :shift_id"),
+        {"shift_id": s.id}
+    )
+    db.execute(
+        text("UPDATE stored_files SET shift_id = NULL WHERE shift_id = :shift_id"),
+        {"shift_id": s.id}
+    )
+
+    # 2. Если смена была активной, пересчитываем статус работы ПВЗ
+    pvz_id = s.pvz_id
+    if s.status == "active":
+        other_active = db.scalar(
+            select(Shift.id).where(
+                Shift.pvz_id == pvz_id,
+                Shift.status == "active",
+                Shift.id != s.id
+            ).limit(1)
+        )
+        if pvz_obj := db.get(PVZ, pvz_id):
+            pvz_obj.has_active_shift = bool(other_active)
+            broadcast_pvz_shift_status(pvz_id, pvz_obj.has_active_shift)
+
+    # 3. Отправляем уведомление сотруднику
+    add_notification(
+        db, bg_tasks, s.user_id,
+        "Смена удалена",
+        f"Смена на ПВЗ «{s.pvz_name}» удалена.",
+        "error"
+    )
+
+    # 4. Удаляем смену
     db.delete(s)
     db.commit()
-    broadcast_data_update("leaderboard_updated")
+
+    # 5. Оповещаем клиентов по WebSocket
     broadcast_data_update("shifts_updated")
-    return {"success": True}
+    broadcast_data_update("pvz_updated")
+    broadcast_data_update("leaderboard_updated")
+
+    return {"success": True, "deleted_id": shift_id}
 
 # --- СТАВКИ СМЕН ---
 
