@@ -380,14 +380,24 @@ def resolve_application(
             raise HTTPException(status_code=403, detail="Вы можете рассматривать заявления только сотрудников своих ПВЗ")
 
     app_obj.status = data.status
+    clean_reason = data.reason.strip() if data.reason else None
+
+    # Сохраняем причину отказа в заявлении
+    if data.status == "rejected":
+        app_obj.reject_reason = clean_reason
+    else:
+        app_obj.reject_reason = None
+
     is_appr = data.status == "approved"
-    reason_text = f" Причина: {data.reason.strip()}" if data.reason else ""
+    reason_text = f" Причина: {clean_reason}" if clean_reason else ""
 
     add_notification(
         db, bg_tasks, app_obj.user_id,
         "Заявление одобрено" if is_appr else "Заявление отклонено",
         f"Ваше заявление «{app_obj.type}» было {'одобрено' if is_appr else 'отклонено'}.{reason_text}".strip(),
-        "success" if is_appr else "error"
+        "success" if is_appr else "error",
+        status=data.status,
+        reject_reason=clean_reason if not is_appr else None
     )
 
     db.commit()

@@ -69,7 +69,8 @@ def add_notification(
     n_type: str = "info",
     requester_id: int | None = None,
     pvz_id: int | None = None,
-    status: str | None = None
+    status: str | None = None,
+    reject_reason: str | None = None  # 👈 Добавлено
 ) -> Notification:
     """Универсальный хелпер сохранения уведомления в БД, рассылки Push и WebSocket."""
     n = Notification(
@@ -79,7 +80,8 @@ def add_notification(
         type=n_type,
         requester_id=requester_id,
         pvz_id=pvz_id,
-        status=status
+        status=status,
+        reject_reason=reject_reason   # 👈 Сохраняем в БД
     )
     db.add(n)
     db.commit()
@@ -106,6 +108,7 @@ def add_notification(
             "requester_id": requester_id,
             "pvz_id": pvz_id,
             "status": status,
+            "reject_reason": reject_reason, # 👈 Передаем по WebSocket
             "created_at": n.created_at.isoformat() if n.created_at else None
         },
         timestamp=datetime.now(timezone.utc).isoformat()

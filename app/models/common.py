@@ -18,6 +18,7 @@ class Notification(Base):
     requester_id: Mapped[int | None]
     pvz_id: Mapped[int | None]
     status: Mapped[str | None] = mapped_column(String(32))
+    reject_reason: Mapped[str | None] = mapped_column(Text, nullable=True) # 👈 Добавлено
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
 
 class StandaloneFine(Base):
@@ -52,6 +53,7 @@ class UserApplication(Base):
     type: Mapped[str] = mapped_column(String(64))
     text: Mapped[str] = mapped_column(Text)
     status: Mapped[str] = mapped_column(String(32), default="pending")
+    reject_reason: Mapped[str | None] = mapped_column(Text, nullable=True) # 👈 Добавлено
     is_signed: Mapped[bool] = mapped_column(default=False)
     telegram_file_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
     original_name: Mapped[str | None] = mapped_column(String(255), nullable=True)

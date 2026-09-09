@@ -12,6 +12,7 @@ class NotificationOut(BaseSchema):
     requester_id: int | None = None
     pvz_id: int | None = None
     status: str | None = None
+    reject_reason: str | None = None  # 👈 Добавлено
     created_at: datetime
 
 class IssueFineRequest(BaseSchema):
