@@ -3,9 +3,11 @@ import time
 import httpx
 import os
 import re
+import base64
 from jose import jwt, JWTError
 from fastapi import UploadFile, HTTPException
 from pathlib import Path
+from app.core.config import TELEGRAM_CLIENT_SECRET
 
 from app.core.config import (
     TELEGRAM_BOT_TOKEN, TELEGRAM_STORAGE_CHAT_ID,
@@ -255,6 +257,68 @@ async def exchange_vk_code_for_user_info(
                 target_email = user_obj.get("email", "")
 
         return target_uid or None, target_email or None
+
+async def exchange_telegram_code_for_user_info(
+    code: str,
+    code_verifier: str | None,
+    redirect_uri: str
+) -> tuple[str | None, str | None, str | None]:
+    """
+    Обменивает authorization_code на id_token в Telegram OIDC и возвращает:
+    (telegram_id, full_name, phone_number)
+    """
+    client_id = str(TELEGRAM_CLIENT_ID or "8520713500")
+    client_secret = TELEGRAM_CLIENT_SECRET or os.getenv("TELEGRAM_CLIENT_SECRET", "")
+
+    credentials = f"{client_id}:{client_secret}"
+    basic_auth = base64.b64encode(credentials.encode()).decode()
+
+    # Формируем список кандидатов redirect_uri (в BotFather прописан со слэшем: https://mrnikel.ru/)
+    redirect_candidates = []
+    if redirect_uri:
+        redirect_candidates.append(redirect_uri if redirect_uri.endswith("/") else f"{redirect_uri}/")
+        redirect_candidates.append(redirect_uri.rstrip("/"))
+    redirect_candidates.extend(["https://mrnikel.ru/", "https://mrnikel.ru"])
+
+    seen = set()
+    unique_redirects = [r for r in redirect_candidates if not (r in seen or seen.add(r))]
+
+    id_token = None
+    headers = {
+        "Authorization": f"Basic {basic_auth}",
+        "Content-Type": "application/x-www-form-urlencoded"
+    }
+
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        for r_uri in unique_redirects:
+            payload = {
+                "grant_type": "authorization_code",
+                "code": code,
+                "client_id": client_id,
+                "redirect_uri": r_uri,
+            }
+            if code_verifier:
+                payload["code_verifier"] = code_verifier
+
+            res = await client.post("https://oauth.telegram.org/token", data=payload, headers=headers)
+            if res.is_success:
+                token_data = res.json()
+                id_token = token_data.get("id_token")
+                if id_token:
+                    break
+            else:
+                print(f"[TG OIDC ERROR] Exchange failed with '{r_uri}': {res.status_code} - {res.text}")
+
+    if not id_token:
+        return None, None, None
+
+    # Валидация ID Token через публичные JWKS ключи Telegram
+    payload = await verify_telegram_id_token(id_token)
+    target_uid = str(payload.get("id") or payload.get("sub") or "")
+    full_name = payload.get("name") or payload.get("preferred_username") or ""
+    phone = payload.get("phone_number") or ""
+
+    return target_uid or None, full_name or None, phone or None
 
 def file_url(p: str | None) -> str | None:
     """Формирует абсолютный URL для скачивания файла с API бэкенда."""

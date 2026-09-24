@@ -37,7 +37,7 @@ from app.schemas.auth import (
 )
 from app.schemas.user import UserOut, UpdateTimezoneRequest
 from app.services.telegram import (
-    upload_registration_docs_to_telegram, verify_telegram_id_token, exchange_vk_code_for_user_info, file_url
+    upload_registration_docs_to_telegram, verify_telegram_id_token, exchange_vk_code_for_user_info, exchange_telegram_code_for_user_info, file_url
 )
 from app.services.email import send_email_via_mailersend
 from app.services.push import add_notification
@@ -448,9 +448,16 @@ async def oauth_login(data: OAuthLoginRequest, db: Session = Depends(get_db)):
     if data.provider == "vk" and data.code:
         target_uid, target_email = await exchange_vk_code_for_user_info(data.code, data.code_verifier, data.device_id, data.redirect_uri or "", data.state)
 
-    if data.provider == "telegram" and data.id_token:
-        payload = await verify_telegram_id_token(data.id_token)
-        target_uid = str(payload.get("id") or payload.get("sub"))
+    if data.provider == "telegram":
+        if data.code:
+            target_uid, full_name, phone = await exchange_telegram_code_for_user_info(
+                code=data.code,
+                code_verifier=data.code_verifier,
+                redirect_uri=data.redirect_uri or ""
+            )
+        elif data.id_token:
+            payload = await verify_telegram_id_token(data.id_token)
+            target_uid = str(payload.get("id") or payload.get("sub"))
 
     if not target_uid:
         return {"register": True, "provider": data.provider, "uid": None, "email": ""}
@@ -790,6 +797,34 @@ def bind_tg(data: TelegramBindRequest, db: Session = Depends(get_db)):
     u.telegram_id, u.telegram_token = data.telegram_id, None
     db.commit()
     return {"status": "ok", "full_name": u.full_name or u.login}
+
+@router.post("/auth/telegram-oauth-bind")
+async def telegram_oauth_bind(
+    data: OAuthLoginRequest,
+    u: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    target_uid = None
+    if data.code:
+        target_uid, _, _ = await exchange_telegram_code_for_user_info(
+            code=data.code,
+            code_verifier=data.code_verifier,
+            redirect_uri=data.redirect_uri or ""
+        )
+    elif data.id_token:
+        payload = await verify_telegram_id_token(data.id_token)
+        target_uid = str(payload.get("id") or payload.get("sub"))
+
+    if not target_uid:
+        raise HTTPException(400, "Не удалось верифицировать Telegram аккаунт")
+
+    existing = db.scalar(select(User).where(User.telegram_id == target_uid, User.id != u.id))
+    if existing:
+        raise HTTPException(400, "Этот Telegram аккаунт уже привязан к другому пользователю")
+
+    u.telegram_id = target_uid
+    db.commit()
+    return {"status": "ok", "telegram_id": target_uid, "full_name": u.full_name or u.login}
 
 @router.get("/auth/telegram/profile/{t_id}", response_model=UserOut)
 def tg_profile(t_id: str, x_bot_key: str = Header(""), db: Session = Depends(get_db)):
