@@ -198,36 +198,61 @@ async def upload_registration_docs_to_telegram(
         return [item["document"]["file_id"] for item in result["result"]]
 
 async def exchange_vk_code_for_user_info(
-    code: str, code_verifier: str | None, device_id: str | None, redirect_uri: str, state: str | None = None
+    code: str,
+    code_verifier: str | None,
+    device_id: str | None,
+    redirect_uri: str,
+    state: str | None = None,
+    is_mobile: bool = False
 ) -> tuple[str | None, str | None]:
-    client_id = VK_CLIENT_ID_ANDROID or VK_CLIENT_ID or "54716282"
-    client_secret = VK_CLIENT_SECRET_ANDROID or VK_CLIENT_SECRET
+    # ⚡ Для веба используем именно VK_CLIENT_ID (54671392)
+    client_id = (VK_CLIENT_ID_ANDROID if is_mobile else VK_CLIENT_ID) or "54671392"
+    client_secret = (VK_CLIENT_SECRET_ANDROID if is_mobile else VK_CLIENT_SECRET) or "N17pcpF6X4dOHdv5X6Vu"
 
     payload = {
         "grant_type": "authorization_code",
         "code": code,
         "client_id": client_id,
-        "device_id": device_id or "mobile_app",
-        "redirect_uri": redirect_uri,
+        "redirect_uri": redirect_uri.rstrip("/"),
     }
-    if client_secret: payload["client_secret"] = client_secret
-    if code_verifier: payload["code_verifier"] = code_verifier
-    if state: payload["state"] = state
+    if client_secret:
+        payload["client_secret"] = client_secret
+    if code_verifier:
+        payload["code_verifier"] = code_verifier
+    if device_id:
+        payload["device_id"] = device_id
+    if state:
+        payload["state"] = state
 
     async with httpx.AsyncClient(timeout=10.0) as client:
-        token_res = await client.post("https://id.vk.ru/oauth2/auth", data=payload)
+        # 1. Обмен кода на Access Token VK ID
+        token_res = await client.post("https://id.vk.com/oauth2/auth", data=payload)
         if not token_res.is_success:
-            print(f"[VK ID PKCE ERROR] Status: {token_res.status_code}, Body: {token_res.text}")
+            # Fallback на альтернативный хост VK ID
+            token_res = await client.post("https://id.vk.ru/oauth2/auth", data=payload)
+
+        if not token_res.is_success:
+            print(f"[VK ID ERROR] Status: {token_res.status_code}, Body: {token_res.text}")
             return None, None
 
         token_data = token_res.json()
         target_uid = str(token_data.get("user_id") or token_data.get("userId") or "")
         target_email = token_data.get("email") or ""
 
-        if not target_email and token_data.get("access_token"):
-            info_res = await client.post("https://id.vk.ru/oauth2/user_info", data={"client_id": client_id, "access_token": token_data["access_token"], "device_id": device_id or "mobile_app"})
+        # 2. Если email не пришел в основном ответе, запрашиваем user_info
+        access_token = token_data.get("access_token")
+        if access_token and not target_email:
+            info_payload = {"client_id": client_id, "access_token": access_token}
+            if device_id:
+                info_payload["device_id"] = device_id
+
+            info_res = await client.post("https://id.vk.com/oauth2/user_info", data=info_payload)
+            if not info_res.is_success:
+                info_res = await client.post("https://id.vk.ru/oauth2/user_info", data=info_payload)
+
             if info_res.is_success:
-                target_email = info_res.json().get("user", {}).get("email", "")
+                user_obj = info_res.json().get("user", {})
+                target_email = user_obj.get("email", "")
 
         return target_uid or None, target_email or None
 

@@ -369,6 +369,29 @@ async def yandex_mobile_bind(data: YandexMobileBindRequest, u: User = Depends(ge
     db.commit()
     return {"status": "ok", "yandex_id": target_uid, "full_name": u.full_name or u.login}
 
+@router.post("/auth/vk-bind")
+async def vk_bind(data: VkBindRequest, u: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Привязка аккаунта VK ID к текущему профилю веб-версии"""
+    target_uid, target_email = await exchange_vk_code_for_user_info(
+        code=data.code,
+        code_verifier=data.code_verifier,
+        device_id=data.device_id,
+        redirect_uri=data.redirect_uri or "",
+        state=data.state,
+        is_mobile=False
+    )
+
+    if not target_uid:
+        raise HTTPException(400, "Не удалось верифицировать аккаунт VK ID")
+
+    existing = db.scalar(select(User).where(User.vk_id == target_uid, User.id != u.id))
+    if existing:
+        raise HTTPException(400, "Этот аккаунт VK ID уже привязан к другому пользователю")
+
+    u.vk_id = target_uid
+    db.commit()
+    return {"status": "ok", "vk_id": target_uid, "full_name": u.full_name or u.login}
+
 @router.post("/auth/yandex-bind")
 async def yandex_bind(data: YandexBindRequest, u: User = Depends(get_current_user), db: Session = Depends(get_db)):
     """Привязка аккаунта Яндекс ID для Веб-сайта"""
