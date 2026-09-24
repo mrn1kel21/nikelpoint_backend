@@ -515,16 +515,35 @@ def bind_max(data: MaxBindRequest, db: Session = Depends(get_db)):
 def bind_max_phone(data: MaxBindPhoneRequest, db: Session = Depends(get_db)):
     clean_phone = re.sub(r"\D", "", data.phone)
     u = db.scalar(select(User).where(User.phone == clean_phone))
-    session = db.scalar(select(MaxAuthSession).where(MaxAuthSession.max_id == data.max_id, MaxAuthSession.status == "pending").order_by(MaxAuthSession.created_at.desc()).limit(1))
-    
+    session = db.scalar(
+        select(MaxAuthSession)
+        .where(MaxAuthSession.max_id == data.max_id, MaxAuthSession.status == "pending")
+        .order_by(MaxAuthSession.created_at.desc())
+        .limit(1)
+    )
+
+    # Если пользователь еще не зарегистрирован в системе
     if not u:
-        if session: session.status, session.phone = "prefill", clean_phone; db.commit()
-        raise HTTPException(404, "Сотрудник с таким номером не найден")
-        
+        if session:
+            session.status, session.phone = "prefill", clean_phone
+            db.commit()
+            return {"status": "register", "token": session.token, "phone": clean_phone}
+        return {"status": "register", "phone": clean_phone}
+
     u.max_id = data.max_id
-    if session: session.status, session.user_id, session.phone = "authenticated", u.id, clean_phone
+    session_token = None
+    if session:
+        session.status, session.user_id, session.phone = "authenticated", u.id, clean_phone
+        session_token = session.token
+
     db.commit()
-    return {"status": "ok", "full_name": u.full_name or u.login}
+    return {
+        "status": "ok",
+        "full_name": u.full_name or u.login,
+        "session_active": bool(session),
+        "token": session_token  # 👈 Возвращаем токен боту для формирования кнопки возврата
+    }
+
 
 @router.post("/auth/max-login-init")
 def max_login_init(db: Session = Depends(get_db)):
@@ -536,11 +555,27 @@ def max_login_init(db: Session = Depends(get_db)):
 @router.get("/auth/max-login-check/{token}")
 def max_login_check(token: str, db: Session = Depends(get_db)):
     session = db.scalar(select(MaxAuthSession).where(MaxAuthSession.token == token))
-    if not session: raise HTTPException(404, "Сессия не найдена")
+    if not session:
+        raise HTTPException(404, "Сессия не найдена")
+
     if session.status == "authenticated" and (u := db.get(User, session.user_id)):
         tok, jti, exp = create_refresh_token(str(u.id), timedelta(days=30))
         save_obj(db, RefreshToken(user_id=u.id, token_jti=jti, expires_at=exp))
-        return {"status": "authenticated", "access_token": create_access_token(str(u.id), timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)), "refresh_token": tok}
+        return {
+            "status": "authenticated",
+            "access_token": create_access_token(str(u.id), timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)),
+            "refresh_token": tok
+        }
+
+    if session.status == "prefill":
+        return {
+            "status": "prefill",
+            "register": True,
+            "provider": "max",
+            "phone": session.phone or "",
+            "uid": session.max_id or ""
+        }
+
     return {"status": session.status}
 
 @router.post("/auth/max-login-associate")

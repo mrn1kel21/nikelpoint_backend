@@ -478,43 +478,34 @@ async def process_message(message: dict) -> None:
                 await send_message_async(user_id, "❌ Не удалось распознать номер телефона.")
                 return
 
-            await send_message_async(user_id, "🔄 <i>Проверяю данные и отправляю номер телефона на сайт...</i>")
+            await send_message_async(user_id, "🔄 <i>Проверяю данные и авторизую на сайте...</i>")
             res_data = await bind_max_id_by_phone(phone, str(user_id))
 
             if res_data:
                 status = res_data.get("status")
+                token = res_data.get("token")
+                from max_config import SITE_URL
+                site_url = SITE_URL.rstrip('/')
+
                 if status == "ok":
                     name = res_data.get("full_name", "Сотрудник")
-                    session_active = res_data.get("session_active", False)
+                    # Формируем ссылку прямого входа с токеном
+                    login_link = f"{site_url}/?max_auth_token={token}" if token else site_url
                     
-                    if session_active:
-                        token = res_data.get("token")
-                        from max_config import SITE_URL
-                        login_link = f"{SITE_URL}?max_login_token={token}" if token else SITE_URL
-                        
-                        from max_keyboards import make_inline_keyboard
-                        login_keyboard = make_inline_keyboard([
-                            [{"type": "link", "text": "🌐 Вернуться на сайт", "url": login_link}]
-                        ])
-                        
-                        await send_message_async(
-                            user_id,
-                            f"🎉 <b>Вы успешно вошли на сайт!</b>\n\n"
-                            f"Авторизация для сотрудника <b>{name}</b> подтверждена.\n"
-                            f"Вы можете вернуться на открытую вкладку браузера или нажать на кнопку ниже для быстрого перехода на сайт.",
-                            login_keyboard
-                        )
-                    else:
-                        await send_message_async(
-                            user_id,
-                            f"🎉 <b>Успешно!</b>\n\n"
-                            f"Аккаунт сотрудника <b>{name}</b> привязан к вашему MAX.",
-                            main_menu_keyboard()
-                        )
+                    from max_keyboards import make_inline_keyboard
+                    login_keyboard = make_inline_keyboard([
+                        [{"type": "link", "text": "🌐 Вернуться на сайт", "url": login_link}]
+                    ])
+                    
+                    await send_message_async(
+                        user_id,
+                        f"🎉 <b>Авторизация подтверждена!</b>\n\n"
+                        f"Здравствуйте, <b>{name}</b>!\n\n"
+                        f"Нажмите на кнопку ниже, чтобы вернуться в браузер — вход выполнится автоматически:",
+                        login_keyboard
+                    )
                 elif status == "register":
-                    token = res_data.get("token")
-                    from max_config import SITE_URL
-                    reg_link = f"{SITE_URL}?max_login_token={token}" if token else SITE_URL
+                    reg_link = f"{site_url}/?max_auth_token={token}" if token else f"{site_url}/register"
                     
                     from max_keyboards import make_inline_keyboard
                     reg_keyboard = make_inline_keyboard([
@@ -523,14 +514,13 @@ async def process_message(message: dict) -> None:
                     
                     await send_message_async(
                         user_id,
-                        "✅ <b>Номер телефона отправлен!</b>\n\n"
-                        "Вы еще не зарегистрированы в системе NikelPoint.\n\n"
-                        "Нажмите на кнопку ниже, чтобы открыть страницу регистрации на вашем устройстве — "
-                        "телефон и ваш MAX ID будут заполнены автоматически.",
+                        "✅ <b>Номер телефона подтвержден!</b>\n\n"
+                        "Вы еще не зарегистрированы в NikelPoint.\n\n"
+                        "Нажмите на кнопку ниже, чтобы открыть страницу регистрации — номер телефона и MAX ID будут заполнены автоматически:",
                         reg_keyboard
                     )
                 else:
-                    await send_message_async(user_id, f"❌ Неизвестный ответ бэкенда.")
+                    await send_message_async(user_id, "❌ Неизвестный ответ сервера.")
             else:
                 await send_message_async(user_id, "❌ Не удалось связать аккаунт на сервере.")
             return
