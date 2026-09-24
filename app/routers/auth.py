@@ -94,9 +94,15 @@ async def exchange_yandex_code_for_user_info(
         # Формируем список вариантов redirect_uri для гарантированного обмена токена
         redirect_candidates = []
         if redirect_uri:
-            redirect_candidates.append(redirect_uri)
+            # Приоритетно берем ровно то, что прислал клиент
             redirect_candidates.append(redirect_uri.rstrip('/'))
-        redirect_candidates.append("https://oauth.yandex.ru/verification_code")
+            redirect_candidates.append(f"{redirect_uri.rstrip('/')}/")
+        
+        redirect_candidates.extend([
+            "https://mrnikel.ru",
+            "https://api.mrnikel.ru",
+            "https://oauth.yandex.ru/verification_code"
+        ])
 
         seen = set()
         unique_redirects = [r for r in redirect_candidates if not (r in seen or seen.add(r))]
@@ -115,7 +121,7 @@ async def exchange_yandex_code_for_user_info(
                     token_val = token_res.json().get("access_token")
                     break
                 else:
-                    print(f"[YANDEX OAUTH] Token exchange with redirect_uri='{r_uri}' failed ({client_id}): {token_res.status_code} - {token_res.text}")
+                    print(f"[YANDEX OAUTH] Exchange failed with redirect_uri='{r_uri}': {token_res.status_code} - {token_res.text}")
 
     if not token_val:
         return None, None, None, None
