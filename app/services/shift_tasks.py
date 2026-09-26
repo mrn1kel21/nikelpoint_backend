@@ -246,7 +246,9 @@ async def auto_close_expired_shifts():
 
                 end_utc = midnight_local.astimezone(timezone.utc)
                 s.end_time = end_utc
-                s.status = "closed"
+                s.status = "auto_closed"
+
+                s.rating = p.rating if (p and p.rating is not None) else None
 
                 hours = max(0.0, (end_utc - s.start_time).total_seconds() / 3600.0)
                 rate = get_rate_for_role(db, s.shift_role, s.pvz_id)

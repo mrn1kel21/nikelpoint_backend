@@ -66,13 +66,13 @@ def fetch_users_with_stats(db: Session, users: List[User]) -> List[UserOut]:
     
     main_counts = dict(db.execute(
         select(Shift.user_id, text("count(*)")).where(
-            Shift.user_id.in_(user_ids), Shift.shift_role == "main_employee", Shift.status.in_(["closed", "forced_closed"])
+            Shift.user_id.in_(user_ids), Shift.shift_role == "main_employee", Shift.status.in_(["closed", "forced_closed", "auto_closed"])
         ).group_by(Shift.user_id)
     ).all())
     
     add_counts = dict(db.execute(
         select(Shift.user_id, text("count(*)")).where(
-            Shift.user_id.in_(user_ids), Shift.shift_role == "additional_employee", Shift.status.in_(["closed", "forced_closed"])
+            Shift.user_id.in_(user_ids), Shift.shift_role == "additional_employee", Shift.status.in_(["closed", "forced_closed", "auto_closed"])
         ).group_by(Shift.user_id)
     ).all())
     

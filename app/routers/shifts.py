@@ -339,7 +339,7 @@ def close_shift(
 ):
     """Штатное закрытие рабочей смены с фиксацией рейтинга и обновлением карточки ПВЗ."""
     s = get_or_404(db, Shift, data.shift_id, "Смена не найдена")
-    if s.user_id != u.id or s.status in ("closed", "forced_closed"):
+    if s.user_id != u.id or s.status in ("closed", "forced_closed", "auto_closed"):
         raise HTTPException(400, "Смена не найдена или уже закрыта")
 
     s.end_time = now_utc()
@@ -409,7 +409,7 @@ def force_close_shift(
     """Принудительное закрытие рабочей смены руководителем ПВЗ или администратором."""
     s = get_or_404(db, Shift, shift_id, "Смена не найдена")
 
-    if s.status in ("closed", "forced_closed"):
+    if s.status in ("closed", "forced_closed", "auto_closed"):
         raise HTTPException(400, "Смена уже завершена")
 
     if u.role == "manager":
@@ -423,6 +423,8 @@ def force_close_shift(
 
     start_dt = ensure_utc(s.start_time) or s.end_time
     hours = max(0.0, (s.end_time - start_dt).total_seconds() / 3600.0)
+    pvz = db.get(PVZ, s.pvz_id)
+    s.rating = pvz.rating if (pvz and pvz.rating is not None) else None
     rate = get_rate_for_role(db, s.shift_role, s.pvz_id)
     s.income = round(hours * rate, 2)
 
@@ -510,7 +512,7 @@ def get_leaderboard(
             u.avatar_path,
             (u.avatar_data IS NOT NULL) as has_avatar,
             u.avatar_updated_at,
-            COALESCE(SUM(CASE WHEN s.status IN ('closed', 'forced_closed') THEN 1 ELSE 0 END), 0) as total_count
+            COALESCE(SUM(CASE WHEN s.status IN ('closed', 'forced_closed', 'auto_closed') THEN 1 ELSE 0 END), 0) as total_count
         FROM users u
         LEFT JOIN shifts s ON u.id = s.user_id AND s.shift_role = :role AND s.start_time >= :start_date AND s.start_time < :end_date
         WHERE u.is_active = true

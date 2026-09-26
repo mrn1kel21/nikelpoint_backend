@@ -26,6 +26,7 @@ SHIFT_ROLE_MAP = {
 STATUS_MAP = {
     "closed": "Закрыта",
     "forced_closed": "Принудительно закрыта",
+    "auto_closed": "Автозакрытие",  # 👈 Добавлено
     "active": "Активна"
 }
 
