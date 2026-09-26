@@ -434,23 +434,28 @@ async def yandex_oauth_callback(code: str = Query(...), state: str | None = Quer
 
 @router.post("/auth/oauth-login")
 async def oauth_login(data: OAuthLoginRequest, db: Session = Depends(get_db)):
-    u, target_uid, target_email = None, data.uid, data.email
+    u, target_uid, target_email = None, None, None
 
-    if data.provider in ("yandex", "yandex_android") and (data.code or data.access_token):
+    # Допускаются только провайдеры с серверной валидацией
+    if data.provider in ("yandex", "yandex_android"):
+        if not (data.code or data.access_token):
+            raise HTTPException(400, "Отсутствует код подтверждения или токен")
         is_mobile = data.is_mobile or data.provider == "yandex_android"
-        target_uid, target_email, full_name, avatar_url = await exchange_yandex_code_for_user_info(
+        target_uid, target_email, _, _ = await exchange_yandex_code_for_user_info(
             code=data.code,
             access_token=data.access_token,
             redirect_uri=data.redirect_uri,
             is_mobile=is_mobile
         )
-
-    if data.provider == "vk" and data.code:
-        target_uid, target_email = await exchange_vk_code_for_user_info(data.code, data.code_verifier, data.device_id, data.redirect_uri or "", data.state)
-
-    if data.provider == "telegram":
+    elif data.provider == "vk":
+        if not data.code:
+            raise HTTPException(400, "Отсутствует код подтверждения VK")
+        target_uid, target_email = await exchange_vk_code_for_user_info(
+            data.code, data.code_verifier, data.device_id, data.redirect_uri or "", data.state
+        )
+    elif data.provider == "telegram":
         if data.code:
-            target_uid, full_name, phone = await exchange_telegram_code_for_user_info(
+            target_uid, _, _ = await exchange_telegram_code_for_user_info(
                 code=data.code,
                 code_verifier=data.code_verifier,
                 redirect_uri=data.redirect_uri or ""
@@ -458,17 +463,25 @@ async def oauth_login(data: OAuthLoginRequest, db: Session = Depends(get_db)):
         elif data.id_token:
             payload = await verify_telegram_id_token(data.id_token)
             target_uid = str(payload.get("id") or payload.get("sub"))
+    else:
+        raise HTTPException(400, f"Провайдер '{data.provider}' не поддерживается или не настроен безопасный шлюз")
 
     if not target_uid:
-        return {"register": True, "provider": data.provider, "uid": None, "email": ""}
+        raise HTTPException(401, "Не удалось верифицировать учетную запись во внешнем сервисе")
 
-    attr_map = {"yandex": User.yandex_id, "yandex_android": User.yandex_id, "vk": User.vk_id, "telegram": User.telegram_id, "google": User.google_id, "mailru": User.mailru_id}
-    if attr := attr_map.get(data.provider):
-        u = db.scalar(select(User).where(attr == target_uid))
+    attr_map = {
+        "yandex": User.yandex_id,
+        "yandex_android": User.yandex_id,
+        "vk": User.vk_id,
+        "telegram": User.telegram_id
+    }
+    attr = attr_map[data.provider]
+    u = db.scalar(select(User).where(attr == target_uid))
 
+    # Привязка по email разрешена ТОЛЬКО если email явно подтвержден доверенным OAuth
     if not u and target_email:
         u = db.scalar(select(User).where(User.email == target_email.lower()))
-        if u and attr:
+        if u:
             setattr(u, attr.key, target_uid)
             u.is_email_verified = True
             db.commit()
@@ -476,9 +489,15 @@ async def oauth_login(data: OAuthLoginRequest, db: Session = Depends(get_db)):
     if not u:
         return {"register": True, "provider": data.provider, "uid": target_uid, "email": target_email or ""}
 
+    if not u.is_active:
+        raise HTTPException(403, "Аккаунт пользователя деактивирован")
+
     tok, jti, exp = create_refresh_token(str(u.id), timedelta(days=30))
     save_obj(db, RefreshToken(user_id=u.id, token_jti=jti, expires_at=exp))
-    return TokenResponse(access_token=create_access_token(str(u.id), timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)), refresh_token=tok)
+    return TokenResponse(
+        access_token=create_access_token(str(u.id), timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)),
+        refresh_token=tok
+    )
 
 # --- MAX BOT ВЕБХУКИ И ИНТЕГРАЦИЯ ---
 
@@ -512,8 +531,18 @@ def bind_max(data: MaxBindRequest, db: Session = Depends(get_db)):
     return {"status": "ok", "full_name": u.full_name or u.login}
 
 @router.post("/auth/max-bind-phone")
-def bind_max_phone(data: MaxBindPhoneRequest, db: Session = Depends(get_db)):
+def bind_max_phone(
+    data: MaxBindPhoneRequest,
+    x_bot_key: str = Header("", alias="X-Bot-Key"),
+    db: Session = Depends(get_db)
+):
+    # Строгая проверка сервисного ключа: эндпоинт может вызывать ТОЛЬКО доверенный бот
+    tg_guard(x_bot_key)
+
     clean_phone = re.sub(r"\D", "", data.phone)
+    if not clean_phone or len(clean_phone) < 10:
+        raise HTTPException(400, "Некорректный формат номера телефона")
+
     u = db.scalar(select(User).where(User.phone == clean_phone))
     session = db.scalar(
         select(MaxAuthSession)
@@ -522,7 +551,6 @@ def bind_max_phone(data: MaxBindPhoneRequest, db: Session = Depends(get_db)):
         .limit(1)
     )
 
-    # Если пользователь еще не зарегистрирован в системе
     if not u:
         if session:
             session.status, session.phone = "prefill", clean_phone
@@ -541,7 +569,7 @@ def bind_max_phone(data: MaxBindPhoneRequest, db: Session = Depends(get_db)):
         "status": "ok",
         "full_name": u.full_name or u.login,
         "session_active": bool(session),
-        "token": session_token  # 👈 Возвращаем токен боту для формирования кнопки возврата
+        "token": session_token
     }
 
 
