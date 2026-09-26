@@ -1,5 +1,5 @@
 from datetime import datetime, timezone
-from sqlalchemy import String, Float, Boolean, DateTime
+from sqlalchemy import String, Float, Boolean, DateTime, Integer
 from sqlalchemy.orm import Mapped, mapped_column
 from app.core.database import Base
 
