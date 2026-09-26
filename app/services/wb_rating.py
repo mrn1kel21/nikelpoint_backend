@@ -22,7 +22,7 @@ WB_HEADERS = {
 
 
 async def get_wb_ratings_by_ids(wb_ids: list[int]) -> dict[int, float]:
-    """Запрос рейтингов по списку WB ID через рабочий эндпоинт webapi/poo/byids."""
+    """Запрос рейтингов по списку WB ID через webapi/poo/byids."""
     if not wb_ids:
         return {}
 
@@ -30,9 +30,29 @@ async def get_wb_ratings_by_ids(wb_ids: list[int]) -> dict[int, float]:
     proxy = os.getenv("WB_PROXY_URL") or None
     results: dict[int, float] = {}
 
+    headers = {
+        **WB_HEADERS,
+        "Accept": "application/json, text/plain, */*",
+        "Content-Type": "application/json;charset=UTF-8",
+        "Sec-Fetch-Dest": "empty",
+        "Sec-Fetch-Mode": "cors",
+        "Sec-Fetch-Site": "same-origin",
+    }
+
+    # Подготавливаем оба варианта: числа [157028] и строки ["157028"]
+    int_payload = [int(x) for x in wb_ids]
+    str_payload = [str(x) for x in wb_ids]
+
     try:
-        async with httpx.AsyncClient(timeout=15.0, headers=WB_HEADERS, proxy=proxy, follow_redirects=True) as client:
-            resp = await client.post(url, json=wb_ids)
+        async with httpx.AsyncClient(timeout=15.0, headers=headers, proxy=proxy, follow_redirects=True) as client:
+            # Попытка 1: массив чисел
+            resp = await client.post(url, json=int_payload)
+            
+            # Попытка 2 (если 400): массив строк
+            if resp.status_code == 400:
+                logger.info(f"[WB-RATING] 400 на int payload ({resp.text[:150]}), пробуем строковый payload...")
+                resp = await client.post(url, json=str_payload)
+
             if resp.status_code == 200:
                 data = resp.json()
                 raw_values = data.get("value", {})
@@ -45,7 +65,7 @@ async def get_wb_ratings_by_ids(wb_ids: list[int]) -> dict[int, float]:
                     except (ValueError, TypeError):
                         continue
             else:
-                logger.warning(f"[WB-RATING] Ошибка byids: статус {resp.status_code}")
+                logger.warning(f"[WB-RATING] Ошибка byids: статус {resp.status_code}, тело ответа: {resp.text}")
     except Exception as e:
         logger.error(f"[WB-RATING-ERROR] byids запрос не удался: {e}")
 
