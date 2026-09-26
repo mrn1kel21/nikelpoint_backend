@@ -240,7 +240,7 @@ def close_shift(
     u: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    """Штатное закрытие рабочей смены с сохранением всех метрик и расходников."""
+    """Штатное закрытие рабочей смены с фиксацией рейтинга и обновлением карточки ПВЗ."""
     s = get_or_404(db, Shift, data.shift_id)
     if s.user_id != u.id or s.status == "closed":
         raise HTTPException(403, "Смена не найдена или уже закрыта")
@@ -253,12 +253,15 @@ def close_shift(
     rate = get_rate_for_role(db, s.shift_role, s.pvz_id)
     s.income = round(hours * rate, 2)
 
-    # Сохраняем расходники, рейтинг и сменщика (для основного сотрудника)
+    # Сохраняем расходники, введенный рейтинг и сменщика
     if s.shift_role != "additional_employee":
         if data.rating is not None:
             s.rating = data.rating
-        elif p := db.get(PVZ, s.pvz_id):
-            s.rating = p.rating  # 👈 Автоматически берем актуальный рейтинг с карты WB!
+            # ⚡ Обновляем актуальный рейтинг ПВЗ введённым значением сотрудника
+            if p := db.get(PVZ, s.pvz_id):
+                p.rating = data.rating
+                p.rating_updated_at = now_utc()
+
         s.pkg_mailka = max(0, int(data.pkg_mailka or 0))
         s.pkg_medium = max(0, int(data.pkg_medium or 0))
         s.pkg_large = max(0, int(data.pkg_large or 0))
@@ -284,8 +287,8 @@ def close_shift(
         )
         p.has_active_shift = bool(other_active_exists)
         broadcast_pvz_shift_status(p.id, p.has_active_shift)
+        broadcast_data_update("pvz_updated")  # 👈 Обновляем карточку ПВЗ на фронтенде с новым рейтингом!
         
-    # Уведомление сотрудника о завершении смены
     add_notification(
         db, bg_tasks, s.user_id,
         "Смена закрыта",

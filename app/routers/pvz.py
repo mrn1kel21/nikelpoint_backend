@@ -1,13 +1,9 @@
-# ================================================================================
-# FILE: app/routers/pvz.py
-# ================================================================================
-
 import json
 import asyncio
 from datetime import datetime, timezone, timedelta
-from fastapi import APIRouter, Depends, HTTPException, Request, BackgroundTasks, Query
+from fastapi import APIRouter, Depends, HTTPException, Request, BackgroundTasks
 from fastapi.responses import StreamingResponse
-from sqlalchemy import select, and_
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db, save_obj, get_or_404
@@ -19,10 +15,6 @@ from app.models.user import User
 from app.schemas.pvz import PVZOut, CreatePVZRequest, UpdatePVZRequest, ResolveAccessRequest
 from app.services.push import add_notification
 from app.services.websocket import broadcast_data_update, broadcast_pvz_shift_status
-
-from app.services.wb_rating import (
-    find_wb_id_by_address, get_single_wb_rating, sync_all_pvz_wb_ratings, search_wb_pickups
-)
 
 router = APIRouter(tags=["PVZ"])
 
@@ -43,7 +35,6 @@ def get_pvz_list(db: Session = Depends(get_db), u: User = Depends(get_current_us
     """Получение ПВЗ с учетом роли, назначений и временного доступа."""
     stmt = select(PVZ)
 
-    # Админская страница должна видеть отключённые ПВЗ, чтобы их можно было вернуть.
     if u.role not in ("owner", "admin"):
         stmt = stmt.where(PVZ.is_active == True)
 
@@ -52,7 +43,6 @@ def get_pvz_list(db: Session = Depends(get_db), u: User = Depends(get_current_us
     elif u.role not in ("owner", "admin"):
         allowed_ids = set(u.assigned_pvz_ids or [])
         
-        # Если у сотрудника есть активный временный доступ (12 часов) к ПВЗ
         if u.selected_pvz_id and u.selected_pvz_expires_at:
             if now_utc() <= ensure_utc(u.selected_pvz_expires_at):
                 allowed_ids.add(u.selected_pvz_id)
@@ -65,32 +55,16 @@ def get_pvz_list(db: Session = Depends(get_db), u: User = Depends(get_current_us
 
 
 @router.post("/pvz", response_model=PVZOut)
-async def create_pvz(data: CreatePVZRequest, db: Session = Depends(get_db), u: User = Depends(get_manager_user)):
-    """Создание нового ПВЗ с авто-определением рейтинга Wildberries."""
-    pvz_dict = data.model_dump()
-    wb_id = pvz_dict.get("wb_id")
-
-    # Если WB ID не задан вручную, пробуем найти по адресу точки
-    if not wb_id and pvz_dict.get("address"):
-        wb_id = await find_wb_id_by_address(pvz_dict["address"])
-        if wb_id:
-            pvz_dict["wb_id"] = wb_id
-
-    # Если WB ID известен, сразу считываем свежий рейтинг
-    if wb_id:
-        rating = await get_single_wb_rating(wb_id)
-        if rating is not None:
-            pvz_dict["rating"] = rating
-            pvz_dict["rating_updated_at"] = now_utc()
-
-    pvz = save_obj(db, PVZ(**pvz_dict))
+def create_pvz(data: CreatePVZRequest, db: Session = Depends(get_db), u: User = Depends(get_manager_user)):
+    """Создание нового ПВЗ."""
+    pvz = save_obj(db, PVZ(**data.model_dump()))
     broadcast_data_update("pvz_updated")
     return pvz
 
 
 @router.put("/pvz/{pvz_id}", response_model=PVZOut)
-async def update_pvz(pvz_id: int, data: UpdatePVZRequest, db: Session = Depends(get_db), u: User = Depends(get_manager_user)):
-    """Обновление параметров ПВЗ."""
+def update_pvz(pvz_id: int, data: UpdatePVZRequest, db: Session = Depends(get_db), u: User = Depends(get_manager_user)):
+    """Обновление параметров ПВЗ (включая ручной ввод рейтинга)."""
     p = get_or_404(db, PVZ, pvz_id)
     if u.role == "manager" and p.manager_user_id != u.id:
         raise HTTPException(403, "У вас нет прав на управление данным ПВЗ")
@@ -99,56 +73,9 @@ async def update_pvz(pvz_id: int, data: UpdatePVZRequest, db: Session = Depends(
     for k, v in dump.items():
         setattr(p, k, v)
 
-    # Если обновился адрес или wb_id, актуализируем рейтинг
-    if "wb_id" in dump and dump["wb_id"]:
-        new_rating = await get_single_wb_rating(dump["wb_id"])
-        if new_rating is not None:
-            p.rating = new_rating
-            p.rating_updated_at = now_utc()
-
     saved = save_obj(db, p)
     broadcast_data_update("pvz_updated")
     return saved
-
-@router.post("/pvz/{pvz_id}/sync-rating")
-async def sync_single_pvz_rating(pvz_id: int, db: Session = Depends(get_db), u: User = Depends(get_manager_user)):
-    """Принудительное обновление рейтинга ПВЗ из карт Wildberries."""
-    p = get_or_404(db, PVZ, pvz_id)
-    if u.role == "manager" and p.manager_user_id != u.id:
-        raise HTTPException(403, "У вас нет прав на управление данным ПВЗ")
-
-    # Если WB ID еще нет — пробуем найти по адресу
-    if not p.wb_id and p.address:
-        p.wb_id = await find_wb_id_by_address(p.address)
-
-    if not p.wb_id:
-        raise HTTPException(400, "Не указан WB ID пункта, и его не удалось определить автоматически по адресу.")
-
-    rating = await get_single_wb_rating(p.wb_id)
-    if rating is None:
-        raise HTTPException(502, "Wildberries временно не вернул рейтинг для данного пункта.")
-
-    p.rating = rating
-    p.rating_updated_at = now_utc()
-    db.commit()
-
-    broadcast_data_update("pvz_updated")
-    return {"status": "ok", "pvz_id": p.id, "wb_id": p.wb_id, "rating": p.rating}
-
-@router.post("/pvz/sync-all-ratings")
-async def sync_all_ratings_endpoint(u: User = Depends(get_manager_user)):
-    """Массовая ручная синхронизация рейтингов всех ПВЗ."""
-    asyncio.create_task(sync_all_pvz_wb_ratings())
-    return {"status": "started", "message": "Фоновая синхронизация запущена"}
-
-
-@router.get("/pvz/wb-lookup")
-async def lookup_wb_points(
-    query: str = Query(min_length=2, description="Поисковый запрос адреса или названия ПВЗ"),
-    u: User = Depends(get_manager_user)
-):
-    """Поиск пункта выдачи на карте WB по названию/адресу (для быстрого выбора ID)."""
-    return await search_wb_pickups(query)
 
 
 @router.delete("/pvz/{pvz_id}")
@@ -180,7 +107,6 @@ def pvz_ip_login(
     if not allowed_ips or ip not in allowed_ips:
         raise HTTPException(403, f"IP-адрес {ip} не входит в список доверенных для «{p.name}»")
 
-    # Устанавливаем доступ на 12 часов и синхронизируем часовой пояс
     u.selected_pvz_id = p.id
     u.selected_pvz_expires_at = now_utc() + timedelta(hours=12)
     if p.timezone:
@@ -220,7 +146,7 @@ def request_pvz_access(
 
 @router.get("/pvz/request-access/{pvz_id}/status")
 def get_pvz_access_status(pvz_id: int, u: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    """Проверка текущего статуса запроса доступа с учетом 12-часового срока действия."""
+    """Проверка текущего статуса запроса доступа."""
     n = db.scalar(
         select(Notification)
         .where(
@@ -233,7 +159,6 @@ def get_pvz_access_status(pvz_id: int, u: User = Depends(get_current_user), db: 
     if not n:
         return {"status": "none"}
 
-    # Если доступ был одобрен, проверяем, активен ли он сейчас
     if n.status == "approved":
         if u.selected_pvz_id == pvz_id and u.selected_pvz_expires_at:
             if now_utc() <= ensure_utc(u.selected_pvz_expires_at):
@@ -268,7 +193,6 @@ async def get_pvz_events(
 
         return StreamingResponse(event_generator(), media_type="text/event-stream")
 
-    # Проверяем, сданы ли аудит и инвентаризация в текущем месяце для этого ПВЗ
     now = datetime.now(timezone.utc)
     start_of_month = datetime(now.year, now.month, 1, tzinfo=timezone.utc)
 
@@ -329,8 +253,8 @@ async def get_pvz_events(
     return {
         "pvz_id": pvz_id,
         "has_active_shift": p.has_active_shift,
-        "audit": not has_audit,          # True = аудит еще НЕ сдан в этом месяце (горит бейдж)
-        "inventory": not has_inventory,  # True = инвентаризация еще НЕ сдана (горит бейдж)
+        "audit": not has_audit,
+        "inventory": not has_inventory,
         "events": events_list
     }
 
@@ -343,7 +267,7 @@ def resolve_access(
     u: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    """Одобрение или отклонение руководителем запроса доступа к ПВЗ."""
+    """Одобрение или отклонение запроса доступа к ПВЗ."""
     n = get_or_404(db, Notification, n_id)
     if n.user_id != u.id:
         raise HTTPException(403, "У вас нет прав на обработку этого уведомления")

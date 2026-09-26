@@ -25,8 +25,6 @@ from app.services import websocket as ws_service
 from app.services.websocket import heartbeat_loop
 from app.services.shift_tasks import auto_close_shifts_loop
 
-from app.services.wb_rating import auto_sync_wb_ratings_loop
-
 from app.routers import (
     auth_router, users_router, pvz_router, shifts_router,
     schedule_router, fines_prizes_router, files_apps_router, notifications_router
@@ -63,15 +61,11 @@ async def lifespan(app: FastAPI):
 
     auto_close_task = asyncio.create_task(auto_close_shifts_loop())
     ws_heartbeat_task = asyncio.create_task(heartbeat_loop())
-    
-    # 👇 Запуск автосинхронизации рейтингов WB (каждые 2 часа)
-    wb_sync_task = asyncio.create_task(auto_sync_wb_ratings_loop(interval_hours=2))
 
     yield
 
     ws_heartbeat_task.cancel()
     auto_close_task.cancel()
-    wb_sync_task.cancel()  # 👈 Остановка задачи при выключении
 
     try:
         await tg_dp.stop_polling()
@@ -115,9 +109,9 @@ app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
-        "https://mrnikel.ru",               # 👈 Ваш новый фронтенд
-        "https://www.mrnikel.ru",           # 👈 Фронтенд с www
-        "https://api.mrnikel.ru",           # 👈 Ваш новый бэкенд
+        "https://mrnikel.ru",
+        "https://www.mrnikel.ru",
+        "https://api.mrnikel.ru",
         "https://nikelpoint-frontend.vercel.app",
         "https://nikelpoint-backend.onrender.com",
         "http://localhost:5173",
