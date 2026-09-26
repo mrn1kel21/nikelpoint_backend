@@ -84,8 +84,12 @@ ADMIN_TOKEN_EXPIRE = int(os.getenv("ADMIN_TOKEN_EXPIRE_MINUTES", "720"))
 
 # --- БАЗА ДАННЫХ ---
 DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./app.db")
+
+# Заменяем старый префикс Render на явный драйвер psycopg v3
 if DATABASE_URL.startswith("postgres://"):
-    DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
+    DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql+psycopg://", 1)
+elif DATABASE_URL.startswith("postgresql://") and "+psycopg" not in DATABASE_URL:
+    DATABASE_URL = DATABASE_URL.replace("postgresql://", "postgresql+psycopg://", 1)
 
 is_external_pg = "postgresql" in DATABASE_URL and any(
     host in DATABASE_URL for host in [".render.com", "oregon-postgres", "supabase.co", "supabase.com", "pooler.supabase.com"]
