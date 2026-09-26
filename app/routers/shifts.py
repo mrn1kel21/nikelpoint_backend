@@ -255,7 +255,10 @@ def close_shift(
 
     # Сохраняем расходники, рейтинг и сменщика (для основного сотрудника)
     if s.shift_role != "additional_employee":
-        s.rating = data.rating
+        if data.rating is not None:
+            s.rating = data.rating
+        elif p := db.get(PVZ, s.pvz_id):
+            s.rating = p.rating  # 👈 Автоматически берем актуальный рейтинг с карты WB!
         s.pkg_mailka = max(0, int(data.pkg_mailka or 0))
         s.pkg_medium = max(0, int(data.pkg_medium or 0))
         s.pkg_large = max(0, int(data.pkg_large or 0))

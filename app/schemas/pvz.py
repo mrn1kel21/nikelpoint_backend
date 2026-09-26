@@ -13,9 +13,12 @@ class PVZOut(BaseSchema):
     has_active_shift: bool
     is_active: bool
     created_at: datetime
-    # 👇 Добавляем в ответ
     main_rate: int = 0
     additional_rate: int = 0
+    # 👇 Новые поля
+    wb_id: int | None = None
+    rating: float | None = None
+    rating_updated_at: datetime | None = None
 
 class CreatePVZRequest(BaseSchema):
     name: str
@@ -23,9 +26,10 @@ class CreatePVZRequest(BaseSchema):
     allowed_ips: str | None = None
     manager_user_id: int | None = None
     timezone: str | None = "Europe/Moscow"
-    # 👇 Обязательные ставки при создании нового ПВЗ
     main_rate: int = Field(..., ge=0, description="Ставка основного сотрудника (₽/час)")
     additional_rate: int = Field(..., ge=0, description="Ставка дополнительного сотрудника (₽/час)")
+    # 👇 Опциональный ID ПВЗ на картах WB
+    wb_id: int | None = None
 
 class UpdatePVZRequest(BaseSchema):
     name: str | None = None
@@ -35,9 +39,11 @@ class UpdatePVZRequest(BaseSchema):
     has_active_shift: bool | None = None
     timezone: str | None = None
     is_active: bool | None = None
-    # 👇 Возможность изменить ставки в настройках ПВЗ
     main_rate: int | None = Field(None, ge=0)
     additional_rate: int | None = Field(None, ge=0)
+    # 👇 Возможность изменить или привязать WB ID
+    wb_id: int | None = None
+    rating: float | None = None
 
 class UpdateSelectedPvz(BaseSchema):
     pvz_id: int | None = None

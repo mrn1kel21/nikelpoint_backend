@@ -5,7 +5,7 @@
 import json
 import asyncio
 from datetime import datetime, timezone, timedelta
-from fastapi import APIRouter, Depends, HTTPException, Request, BackgroundTasks
+from fastapi import APIRouter, Depends, HTTPException, Request, BackgroundTasks, Query
 from fastapi.responses import StreamingResponse
 from sqlalchemy import select, and_
 from sqlalchemy.orm import Session
@@ -19,6 +19,10 @@ from app.models.user import User
 from app.schemas.pvz import PVZOut, CreatePVZRequest, UpdatePVZRequest, ResolveAccessRequest
 from app.services.push import add_notification
 from app.services.websocket import broadcast_data_update, broadcast_pvz_shift_status
+
+from app.services.wb_rating import (
+    find_wb_id_by_address, get_single_wb_rating, sync_all_pvz_wb_ratings, search_wb_pickups
+)
 
 router = APIRouter(tags=["PVZ"])
 
@@ -61,26 +65,90 @@ def get_pvz_list(db: Session = Depends(get_db), u: User = Depends(get_current_us
 
 
 @router.post("/pvz", response_model=PVZOut)
-def create_pvz(data: CreatePVZRequest, db: Session = Depends(get_db), u: User = Depends(get_manager_user)):
-    """Создание нового ПВЗ."""
-    pvz = save_obj(db, PVZ(**data.model_dump()))
+async def create_pvz(data: CreatePVZRequest, db: Session = Depends(get_db), u: User = Depends(get_manager_user)):
+    """Создание нового ПВЗ с авто-определением рейтинга Wildberries."""
+    pvz_dict = data.model_dump()
+    wb_id = pvz_dict.get("wb_id")
+
+    # Если WB ID не задан вручную, пробуем найти по адресу точки
+    if not wb_id and pvz_dict.get("address"):
+        wb_id = await find_wb_id_by_address(pvz_dict["address"])
+        if wb_id:
+            pvz_dict["wb_id"] = wb_id
+
+    # Если WB ID известен, сразу считываем свежий рейтинг
+    if wb_id:
+        rating = await get_single_wb_rating(wb_id)
+        if rating is not None:
+            pvz_dict["rating"] = rating
+            pvz_dict["rating_updated_at"] = now_utc()
+
+    pvz = save_obj(db, PVZ(**pvz_dict))
     broadcast_data_update("pvz_updated")
     return pvz
 
 
 @router.put("/pvz/{pvz_id}", response_model=PVZOut)
-def update_pvz(pvz_id: int, data: UpdatePVZRequest, db: Session = Depends(get_db), u: User = Depends(get_manager_user)):
+async def update_pvz(pvz_id: int, data: UpdatePVZRequest, db: Session = Depends(get_db), u: User = Depends(get_manager_user)):
     """Обновление параметров ПВЗ."""
     p = get_or_404(db, PVZ, pvz_id)
     if u.role == "manager" and p.manager_user_id != u.id:
         raise HTTPException(403, "У вас нет прав на управление данным ПВЗ")
 
-    for k, v in data.model_dump(exclude_unset=True).items():
+    dump = data.model_dump(exclude_unset=True)
+    for k, v in dump.items():
         setattr(p, k, v)
+
+    # Если обновился адрес или wb_id, актуализируем рейтинг
+    if "wb_id" in dump and dump["wb_id"]:
+        new_rating = await get_single_wb_rating(dump["wb_id"])
+        if new_rating is not None:
+            p.rating = new_rating
+            p.rating_updated_at = now_utc()
 
     saved = save_obj(db, p)
     broadcast_data_update("pvz_updated")
     return saved
+
+@router.post("/pvz/{pvz_id}/sync-rating")
+async def sync_single_pvz_rating(pvz_id: int, db: Session = Depends(get_db), u: User = Depends(get_manager_user)):
+    """Принудительное обновление рейтинга ПВЗ из карт Wildberries."""
+    p = get_or_404(db, PVZ, pvz_id)
+    if u.role == "manager" and p.manager_user_id != u.id:
+        raise HTTPException(403, "У вас нет прав на управление данным ПВЗ")
+
+    # Если WB ID еще нет — пробуем найти по адресу
+    if not p.wb_id and p.address:
+        p.wb_id = await find_wb_id_by_address(p.address)
+
+    if not p.wb_id:
+        raise HTTPException(400, "Не указан WB ID пункта, и его не удалось определить автоматически по адресу.")
+
+    rating = await get_single_wb_rating(p.wb_id)
+    if rating is None:
+        raise HTTPException(502, "Wildberries временно не вернул рейтинг для данного пункта.")
+
+    p.rating = rating
+    p.rating_updated_at = now_utc()
+    db.commit()
+
+    broadcast_data_update("pvz_updated")
+    return {"status": "ok", "pvz_id": p.id, "wb_id": p.wb_id, "rating": p.rating}
+
+@router.post("/pvz/sync-all-ratings")
+async def sync_all_ratings_endpoint(u: User = Depends(get_manager_user)):
+    """Массовая ручная синхронизация рейтингов всех ПВЗ."""
+    asyncio.create_task(sync_all_pvz_wb_ratings())
+    return {"status": "started", "message": "Фоновая синхронизация запущена"}
+
+
+@router.get("/pvz/wb-lookup")
+async def lookup_wb_points(
+    query: str = Query(min_length=2, description="Поисковый запрос адреса или названия ПВЗ"),
+    u: User = Depends(get_manager_user)
+):
+    """Поиск пункта выдачи на карте WB по названию/адресу (для быстрого выбора ID)."""
+    return await search_wb_pickups(query)
 
 
 @router.delete("/pvz/{pvz_id}")

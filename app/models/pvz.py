@@ -1,5 +1,5 @@
 from datetime import datetime, timezone
-from sqlalchemy import Column, Integer, ForeignKey, JSON, UniqueConstraint, String, Text, DateTime
+from sqlalchemy import Column, Integer, BigInteger, Float, ForeignKey, JSON, UniqueConstraint, String, Text, DateTime
 from sqlalchemy.orm import Mapped, mapped_column
 from app.core.database import Base
 
@@ -18,9 +18,14 @@ class PVZ(Base):
     timezone: Mapped[str | None] = mapped_column(String(64), default="Europe/Moscow", server_default="Europe/Moscow")
     is_active: Mapped[bool] = mapped_column(default=True)
     
-    # 👇 Новые поля индивидуальных ставок (руб/час)
+    # Индивидуальные ставки (руб/час)
     main_rate: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     additional_rate: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+
+    # 👇 Интеграция с картами Wildberries
+    wb_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True, index=True)
+    rating: Mapped[float | None] = mapped_column(Float, nullable=True)
+    rating_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
 

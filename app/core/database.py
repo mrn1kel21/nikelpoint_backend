@@ -54,6 +54,10 @@ def check_and_add_application_columns():
         "ALTER TABLE user_applications ADD COLUMN IF NOT EXISTS reject_reason TEXT",
         "ALTER TABLE pvz ADD COLUMN IF NOT EXISTS main_rate INTEGER DEFAULT 0",
         "ALTER TABLE pvz ADD COLUMN IF NOT EXISTS additional_rate INTEGER DEFAULT 0",
+        # 👇 Добавляем новые колонки для рейтинга WB:
+        "ALTER TABLE pvz ADD COLUMN IF NOT EXISTS wb_id BIGINT",
+        "ALTER TABLE pvz ADD COLUMN IF NOT EXISTS rating FLOAT",
+        "ALTER TABLE pvz ADD COLUMN IF NOT EXISTS rating_updated_at TIMESTAMP WITH TIME ZONE",
     ]
     for stmt in statements:
         try:
