@@ -203,7 +203,8 @@ def _format_history(item: Shift | StandaloneFine, is_shift: bool, db: Session | 
         "shift_date": shift_date_str,
         "shift_pvz": shift_pvz_name,
         "shift_start_time": shift_start_time_iso,
-        "fines": shift_fines_list
+        "fines": shift_fines_list,
+        "box_count": getattr(item, "box_count", 0) or 0
     }
     return {**base, **(shift_stats(item) if is_shift else ShiftStats().model_dump())}
 

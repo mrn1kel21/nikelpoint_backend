@@ -16,7 +16,7 @@ class ShiftStats(BaseSchema):
 class ShiftOpenRequest(BaseSchema):
     pvz_id: int
     shift_role: str
-    box_count: int
+    box_count: int = 0
 
 class ShiftCloseRequest(ShiftStats):
     shift_id: int

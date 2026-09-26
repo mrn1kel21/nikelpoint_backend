@@ -19,7 +19,7 @@ class Shift(Base):
     end_time: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     status: Mapped[str] = mapped_column(String(32), default="active")
     income: Mapped[float] = mapped_column(Float, default=0.0)
-    box_count: Mapped[int] = mapped_column(default=0)
+    box_count: Mapped[int] = mapped_column(Integer, default=0)
     rating: Mapped[float | None] = mapped_column(Float, nullable=True)
     
     # Статистика упаковки/расходников

@@ -319,7 +319,7 @@ def open_shift(
         pvz_name=p.name,
         shift_role=data.shift_role,
         start_time=now_utc(),
-        box_count=data.box_count if data.shift_role != "additional_employee" else 0
+        box_count=data.box_count if data.shift_role != "additional_employee" else 0  # 👈 сохранение приёмки
     )
     p.has_active_shift = True
     saved = save_obj(db, s)
