@@ -5,75 +5,69 @@ import httpx
 from datetime import datetime, timezone
 from sqlalchemy import select
 
-from app.core.config import YC_WB_FUNCTION_URL, YC_WB_FUNCTION_KEY
-
 logger = logging.getLogger("wb_rating")
 
+# Прокси по умолчанию (из ваших данных) либо из переменной окружения WB_PROXY_URL
+DEFAULT_WB_PROXY = "http://znMhsz:Tk2JXE@5.188.208.245:8000"
+
+# Полные браузерные заголовки для обхода антибота
 WB_HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
         "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
     ),
-    "Accept": "*/*",
+    "Accept": "application/json, text/plain, */*",
     "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
-    "Content-Type": "application/json",
+    "Content-Type": "application/json;charset=UTF-8",
     "x-requested-with": "XMLHttpRequest",
     "Origin": "https://www.wildberries.ru",
     "Referer": "https://www.wildberries.ru/services/besplatnaya-dostavka?desktop=1",
+    "Sec-Ch-Ua": '"Not/A)Brand";v="8", "Chromium";v="126", "Google Chrome";v="126"',
+    "Sec-Ch-Ua-Mobile": "?0",
+    "Sec-Ch-Ua-Platform": '"Windows"',
+    "Sec-Fetch-Dest": "empty",
+    "Sec-Fetch-Mode": "cors",
+    "Sec-Fetch-Site": "same-origin",
 }
 
 
 async def get_wb_ratings_by_ids(wb_ids: list[int]) -> dict[int, float]:
     """
-    Запрос рейтингов по списку WB ID.
-    При наличии YC_WB_FUNCTION_URL запрос идет через Yandex Cloud Function.
-    В противном случае используется прямой запрос (с WB_PROXY_URL, если задан).
+    Запрос рейтингов по списку WB ID напрямую к Wildberries через российский прокси.
     """
     if not wb_ids:
         return {}
 
-    # === ВАРИАНТ 1: Запрос через функцию в Yandex Cloud ===
-    if YC_WB_FUNCTION_URL:
-        headers = {"Content-Type": "application/json"}
-        if YC_WB_FUNCTION_KEY:
-            headers["X-Auth-Token"] = YC_WB_FUNCTION_KEY
-
-        payload = {"wb_ids": [int(x) for x in wb_ids]}
-
-        try:
-            async with httpx.AsyncClient(timeout=15.0) as client:
-                resp = await client.post(YC_WB_FUNCTION_URL, json=payload, headers=headers)
-                if resp.status_code == 200:
-                    data = resp.json()
-                    raw_ratings = data.get("ratings", {})
-                    # Приводим строковые ключи JSON к int
-                    return {int(k): float(v) for k, v in raw_ratings.items()}
-                else:
-                    logger.warning(
-                        f"[YC-WB-FUNCTION] Функция вернула статус {resp.status_code}: {resp.text}"
-                    )
-        except Exception as e:
-            logger.error(f"[YC-WB-FUNCTION-ERROR] Ошибка запроса к Yandex Cloud Function: {e}")
-
-    # === ВАРИАНТ 2: Резервный локальный / прокси запрос напрямую к WB ===
     url = "https://www.wildberries.ru/webapi/poo/byids"
-    proxy = os.getenv("WB_PROXY_URL") or None
+    proxy = os.getenv("WB_PROXY_URL") or DEFAULT_WB_PROXY
     results: dict[int, float] = {}
-
-    headers = {
-        **WB_HEADERS,
-        "Accept": "application/json, text/plain, */*",
-        "Content-Type": "application/json;charset=UTF-8",
-        "Sec-Fetch-Dest": "empty",
-        "Sec-Fetch-Mode": "cors",
-        "Sec-Fetch-Site": "same-origin",
-    }
 
     int_payload = [int(x) for x in wb_ids]
     str_payload = [str(x) for x in wb_ids]
 
     try:
-        async with httpx.AsyncClient(timeout=15.0, headers=headers, proxy=proxy, follow_redirects=True) as client:
+        # httpx.AsyncClient автоматически сохраняет полученные Cookies между запросами
+        async with httpx.AsyncClient(
+            timeout=20.0,
+            headers=WB_HEADERS,
+            proxy=proxy,
+            follow_redirects=True
+        ) as client:
+            # 1. Быстрый прогрев: забираем сессионные куки с карты доставки WB
+            try:
+                await client.get(
+                    "https://www.wildberries.ru/services/besplatnaya-dostavka?desktop=1",
+                    headers={
+                        "User-Agent": WB_HEADERS["User-Agent"],
+                        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                        "Accept-Language": "ru-RU,ru;q=0.9",
+                    },
+                    timeout=8.0
+                )
+            except Exception as warmup_err:
+                logger.debug(f"[WB-RATING] Прогрев сессии: {warmup_err}")
+
+            # 2. Основной запрос за рейтингами
             resp = await client.post(url, json=int_payload)
             if resp.status_code == 400:
                 resp = await client.post(url, json=str_payload)
@@ -90,15 +84,17 @@ async def get_wb_ratings_by_ids(wb_ids: list[int]) -> dict[int, float]:
                     except (ValueError, TypeError):
                         continue
             else:
-                logger.warning(f"[WB-RATING] Ошибка byids: статус {resp.status_code}, ответ: {resp.text[:200]}")
+                logger.warning(
+                    f"[WB-RATING] Ошибка byids: статус {resp.status_code}, тело: {resp.text[:150]}"
+                )
     except Exception as e:
-        logger.error(f"[WB-RATING-ERROR] Прямой запрос к WB не удался: {e}")
+        logger.error(f"[WB-RATING-ERROR] Ошибка запроса через прокси ({proxy}): {e}")
 
     return results
 
 
 async def get_single_wb_rating(wb_id: int) -> float | None:
-    """Получает рейтинг одного ПВЗ."""
+    """Получает рейтинг одного конкретного ПВЗ."""
     ratings = await get_wb_ratings_by_ids([wb_id])
     return ratings.get(wb_id)
 
@@ -124,14 +120,14 @@ async def sync_all_pvz_wb_ratings():
         ).all()
 
         if not pvzs_with_id:
-            logger.info("[WB-RATING] Нет ПВЗ с заполненным wb_id для синхронизации.")
+            logger.info("[WB-RATING] Нет активных ПВЗ с заполненным wb_id для синхронизации.")
             return
 
         wb_ids = [p.wb_id for p in pvzs_with_id]
-        logger.info(f"[WB-RATING] Запрос рейтингов для WB ID: {wb_ids}")
+        logger.info(f"[WB-RATING] Запрос рейтингов через прокси для WB ID: {wb_ids}")
 
         ratings_map = await get_wb_ratings_by_ids(wb_ids)
-        logger.info(f"[WB-RATING] Получены рейтинги: {ratings_map}")
+        logger.info(f"[WB-RATING] Ответ от WB: {ratings_map}")
 
         now = datetime.now(timezone.utc)
         updated_any = False
@@ -142,14 +138,14 @@ async def sync_all_pvz_wb_ratings():
                 p.rating = rate
                 p.rating_updated_at = now
                 updated_any = True
-                logger.info(f"[WB-RATING] Обновлен рейтинг {rate} для ПВЗ {p.name}")
+                logger.info(f"[WB-RATING] Обновлен рейтинг {rate} для ПВЗ «{p.name}» (ID: {p.wb_id})")
 
         if updated_any:
             db.commit()
             broadcast_data_update("pvz_updated")
-            logger.info("[WB-RATING] Рейтинги успешно сохранены в БД.")
+            logger.info("[WB-RATING] Рейтинги успешно обновлены в базе данных.")
     except Exception as e:
-        logger.error(f"[SYNC-WB-RATINGS] Ошибка автообновления: {e}")
+        logger.error(f"[SYNC-WB-RATINGS] Ошибка автообновления рейтингов: {e}")
         db.rollback()
     finally:
         db.close()
