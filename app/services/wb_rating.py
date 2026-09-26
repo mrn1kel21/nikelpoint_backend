@@ -5,6 +5,8 @@ import httpx
 from datetime import datetime, timezone
 from sqlalchemy import select
 
+from app.core.config import YC_WB_FUNCTION_URL, YC_WB_FUNCTION_KEY
+
 logger = logging.getLogger("wb_rating")
 
 WB_HEADERS = {
@@ -22,10 +24,38 @@ WB_HEADERS = {
 
 
 async def get_wb_ratings_by_ids(wb_ids: list[int]) -> dict[int, float]:
-    """Запрос рейтингов по списку WB ID через webapi/poo/byids."""
+    """
+    Запрос рейтингов по списку WB ID.
+    При наличии YC_WB_FUNCTION_URL запрос идет через Yandex Cloud Function.
+    В противном случае используется прямой запрос (с WB_PROXY_URL, если задан).
+    """
     if not wb_ids:
         return {}
 
+    # === ВАРИАНТ 1: Запрос через функцию в Yandex Cloud ===
+    if YC_WB_FUNCTION_URL:
+        headers = {"Content-Type": "application/json"}
+        if YC_WB_FUNCTION_KEY:
+            headers["X-Auth-Token"] = YC_WB_FUNCTION_KEY
+
+        payload = {"wb_ids": [int(x) for x in wb_ids]}
+
+        try:
+            async with httpx.AsyncClient(timeout=15.0) as client:
+                resp = await client.post(YC_WB_FUNCTION_URL, json=payload, headers=headers)
+                if resp.status_code == 200:
+                    data = resp.json()
+                    raw_ratings = data.get("ratings", {})
+                    # Приводим строковые ключи JSON к int
+                    return {int(k): float(v) for k, v in raw_ratings.items()}
+                else:
+                    logger.warning(
+                        f"[YC-WB-FUNCTION] Функция вернула статус {resp.status_code}: {resp.text}"
+                    )
+        except Exception as e:
+            logger.error(f"[YC-WB-FUNCTION-ERROR] Ошибка запроса к Yandex Cloud Function: {e}")
+
+    # === ВАРИАНТ 2: Резервный локальный / прокси запрос напрямую к WB ===
     url = "https://www.wildberries.ru/webapi/poo/byids"
     proxy = os.getenv("WB_PROXY_URL") or None
     results: dict[int, float] = {}
@@ -39,18 +69,13 @@ async def get_wb_ratings_by_ids(wb_ids: list[int]) -> dict[int, float]:
         "Sec-Fetch-Site": "same-origin",
     }
 
-    # Подготавливаем оба варианта: числа [157028] и строки ["157028"]
     int_payload = [int(x) for x in wb_ids]
     str_payload = [str(x) for x in wb_ids]
 
     try:
         async with httpx.AsyncClient(timeout=15.0, headers=headers, proxy=proxy, follow_redirects=True) as client:
-            # Попытка 1: массив чисел
             resp = await client.post(url, json=int_payload)
-            
-            # Попытка 2 (если 400): массив строк
             if resp.status_code == 400:
-                logger.info(f"[WB-RATING] 400 на int payload ({resp.text[:150]}), пробуем строковый payload...")
                 resp = await client.post(url, json=str_payload)
 
             if resp.status_code == 200:
@@ -65,26 +90,24 @@ async def get_wb_ratings_by_ids(wb_ids: list[int]) -> dict[int, float]:
                     except (ValueError, TypeError):
                         continue
             else:
-                logger.warning(f"[WB-RATING] Ошибка byids: статус {resp.status_code}, тело ответа: {resp.text}")
+                logger.warning(f"[WB-RATING] Ошибка byids: статус {resp.status_code}, ответ: {resp.text[:200]}")
     except Exception as e:
-        logger.error(f"[WB-RATING-ERROR] byids запрос не удался: {e}")
+        logger.error(f"[WB-RATING-ERROR] Прямой запрос к WB не удался: {e}")
 
     return results
 
 
 async def get_single_wb_rating(wb_id: int) -> float | None:
-    """Получает рейтинг одного ПВЗ через рабочий метод byids."""
+    """Получает рейтинг одного ПВЗ."""
     ratings = await get_wb_ratings_by_ids([wb_id])
     return ratings.get(wb_id)
 
 
 async def find_wb_id_by_address(target_address: str) -> int | None:
-    """Безопасный фоллбэк поиска по адресу (чтобы не вызывать 404 на устаревших URL)."""
     return None
 
 
 async def search_wb_pickups(query: str, limit: int = 10) -> list[dict]:
-    """Безопасный фоллбэк поиска списка ПВЗ."""
     return []
 
 
@@ -108,7 +131,7 @@ async def sync_all_pvz_wb_ratings():
         logger.info(f"[WB-RATING] Запрос рейтингов для WB ID: {wb_ids}")
 
         ratings_map = await get_wb_ratings_by_ids(wb_ids)
-        logger.info(f"[WB-RATING] Ответ от WB: {ratings_map}")
+        logger.info(f"[WB-RATING] Получены рейтинги: {ratings_map}")
 
         now = datetime.now(timezone.utc)
         updated_any = False
@@ -124,7 +147,7 @@ async def sync_all_pvz_wb_ratings():
         if updated_any:
             db.commit()
             broadcast_data_update("pvz_updated")
-            logger.info(f"[WB-RATING] Рейтинги успешно сохранены в БД.")
+            logger.info("[WB-RATING] Рейтинги успешно сохранены в БД.")
     except Exception as e:
         logger.error(f"[SYNC-WB-RATINGS] Ошибка автообновления: {e}")
         db.rollback()

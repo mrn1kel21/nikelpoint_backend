@@ -135,3 +135,6 @@ SITE_URL = os.getenv("SITE_URL", "https://mrnikel.ru")
 SHIFT_KEYS = ("pkg_mailka", "pkg_medium", "pkg_large", "tape", "re_16_25", "re_25_40", "re_30_40", "re_50_60", "re_70_80")
 ALLOWED_USER_ROLES = {"user", "employee", "manager", "owner"}
 REPORT_NAMES = {"returns": "Скриншот возвратов", "audit": "Аудит", "inventory": "Инвентаризация", "utilities": "Показания ЖКХ"}
+
+YC_WB_FUNCTION_URL = os.getenv("YC_WB_FUNCTION_URL", "")
+YC_WB_FUNCTION_KEY = os.getenv("YC_WB_FUNCTION_KEY", "")
