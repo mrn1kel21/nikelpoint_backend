@@ -1,7 +1,7 @@
 import os
+import asyncio
 import logging
 import httpx
-import asyncio
 from datetime import datetime, timezone
 from sqlalchemy import select
 
@@ -22,10 +22,7 @@ WB_HEADERS = {
 
 
 async def get_wb_ratings_by_ids(wb_ids: list[int]) -> dict[int, float]:
-    """
-    Запрос рейтингов по списку WB ID через рабочий эндпоинт webapi/poo/byids.
-    Возвращает словарь {wb_id: rate}.
-    """
+    """Запрос рейтингов по списку WB ID через рабочий эндпоинт webapi/poo/byids."""
     if not wb_ids:
         return {}
 
@@ -48,7 +45,7 @@ async def get_wb_ratings_by_ids(wb_ids: list[int]) -> dict[int, float]:
                     except (ValueError, TypeError):
                         continue
             else:
-                logger.warning(f"[WB-RATING] Ошибка byids: статус {resp.status_code}, ответ: {resp.text[:200]}")
+                logger.warning(f"[WB-RATING] Ошибка byids: статус {resp.status_code}")
     except Exception as e:
         logger.error(f"[WB-RATING-ERROR] byids запрос не удался: {e}")
 
@@ -61,6 +58,16 @@ async def get_single_wb_rating(wb_id: int) -> float | None:
     return ratings.get(wb_id)
 
 
+async def find_wb_id_by_address(target_address: str) -> int | None:
+    """Безопасный фоллбэк поиска по адресу (чтобы не вызывать 404 на устаревших URL)."""
+    return None
+
+
+async def search_wb_pickups(query: str, limit: int = 10) -> list[dict]:
+    """Безопасный фоллбэк поиска списка ПВЗ."""
+    return []
+
+
 async def sync_all_pvz_wb_ratings():
     """Синхронизирует рейтинги для всех активных ПВЗ с заполненным wb_id."""
     from app.core.database import SessionLocal
@@ -69,7 +76,6 @@ async def sync_all_pvz_wb_ratings():
 
     db = SessionLocal()
     try:
-        # Берём все ПВЗ, у которых задан wb_id
         pvzs_with_id = db.scalars(
             select(PVZ).where(PVZ.is_active == True, PVZ.wb_id.isnot(None))
         ).all()
@@ -82,7 +88,7 @@ async def sync_all_pvz_wb_ratings():
         logger.info(f"[WB-RATING] Запрос рейтингов для WB ID: {wb_ids}")
 
         ratings_map = await get_wb_ratings_by_ids(wb_ids)
-        logger.info(f"[WB-RATING] Получен ответ от WB: {ratings_map}")
+        logger.info(f"[WB-RATING] Ответ от WB: {ratings_map}")
 
         now = datetime.now(timezone.utc)
         updated_any = False
@@ -93,12 +99,12 @@ async def sync_all_pvz_wb_ratings():
                 p.rating = rate
                 p.rating_updated_at = now
                 updated_any = True
-                logger.info(f"[WB-RATING] Установлен рейтинг {rate} для ПВЗ {p.name} (WB ID {p.wb_id})")
+                logger.info(f"[WB-RATING] Обновлен рейтинг {rate} для ПВЗ {p.name}")
 
         if updated_any:
             db.commit()
             broadcast_data_update("pvz_updated")
-            logger.info(f"[WB-RATING] Успешно сохранены рейтинги для {len(pvzs_with_id)} ПВЗ.")
+            logger.info(f"[WB-RATING] Рейтинги успешно сохранены в БД.")
     except Exception as e:
         logger.error(f"[SYNC-WB-RATINGS] Ошибка автообновления: {e}")
         db.rollback()
@@ -107,8 +113,7 @@ async def sync_all_pvz_wb_ratings():
 
 
 async def auto_sync_wb_ratings_loop(interval_hours: int = 2):
-    """Фоновый цикл автообновления рейтингов WB каждые N часов."""
-    # Первый запуск через 5 секунд после старта сервера
+    """Фоновый цикл автообновления каждые 2 часа."""
     await asyncio.sleep(5)
     while True:
         try:
