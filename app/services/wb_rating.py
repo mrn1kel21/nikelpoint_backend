@@ -1,9 +1,7 @@
 import os
-import re
-import time
-import asyncio
 import logging
 import httpx
+import asyncio
 from datetime import datetime, timezone
 from sqlalchemy import select
 
@@ -22,14 +20,11 @@ WB_HEADERS = {
     "Referer": "https://www.wildberries.ru/services/besplatnaya-dostavka?desktop=1",
 }
 
-_cached_pickups_list: list[dict] = []
-_cached_pickups_time: float = 0
-
 
 async def get_wb_ratings_by_ids(wb_ids: list[int]) -> dict[int, float]:
     """
-    Пакетный запрос рейтингов по списку WB ID через webapi/poo/byids.
-    Возвращает словарь {wb_id: rating}.
+    Запрос рейтингов по списку WB ID через рабочий эндпоинт webapi/poo/byids.
+    Возвращает словарь {wb_id: rate}.
     """
     if not wb_ids:
         return {}
@@ -39,7 +34,7 @@ async def get_wb_ratings_by_ids(wb_ids: list[int]) -> dict[int, float]:
     results: dict[int, float] = {}
 
     try:
-        async with httpx.AsyncClient(timeout=12.0, headers=WB_HEADERS, proxy=proxy, follow_redirects=True) as client:
+        async with httpx.AsyncClient(timeout=15.0, headers=WB_HEADERS, proxy=proxy, follow_redirects=True) as client:
             resp = await client.post(url, json=wb_ids)
             if resp.status_code == 200:
                 data = resp.json()
@@ -53,7 +48,7 @@ async def get_wb_ratings_by_ids(wb_ids: list[int]) -> dict[int, float]:
                     except (ValueError, TypeError):
                         continue
             else:
-                logger.warning(f"[WB-RATING] Ошибка byids: статус {resp.status_code}")
+                logger.warning(f"[WB-RATING] Ошибка byids: статус {resp.status_code}, ответ: {resp.text[:200]}")
     except Exception as e:
         logger.error(f"[WB-RATING-ERROR] byids запрос не удался: {e}")
 
@@ -61,164 +56,49 @@ async def get_wb_ratings_by_ids(wb_ids: list[int]) -> dict[int, float]:
 
 
 async def get_single_wb_rating(wb_id: int) -> float | None:
-    """Резервный запрос рейтинга конкретного ПВЗ через webapi/spa/poo/{id}/show."""
-    url = f"https://www.wildberries.ru/webapi/spa/poo/{wb_id}/show"
-    proxy = os.getenv("WB_PROXY_URL") or None
-
-    try:
-        async with httpx.AsyncClient(timeout=10.0, headers=WB_HEADERS, proxy=proxy, follow_redirects=True) as client:
-            resp = await client.get(url)
-            if resp.status_code == 200:
-                data = resp.json()
-                item = data.get("value") or data
-                rate_val = item.get("rate") or item.get("rating")
-                if rate_val is not None:
-                    return round(float(rate_val), 2)
-    except Exception as e:
-        logger.error(f"[WB-SINGLE-RATING-ERROR] ID {wb_id}: {e}")
-
-    return None
-
-
-async def get_all_wb_pickups(force_refresh: bool = False) -> list[dict]:
-    """
-    Загружает справочник всех ПВЗ с адресами и ID из Wildberries.
-    Кэширует результат в оперативной памяти на 6 часов.
-    """
-    global _cached_pickups_list, _cached_pickups_time
-    now = time.time()
-    if not force_refresh and _cached_pickups_list and (now - _cached_pickups_time < 21600):
-        return _cached_pickups_list
-
-    url = "https://www.wildberries.ru/webapi/spa/modules/pickups"
-    proxy = os.getenv("WB_PROXY_URL") or None
-
-    try:
-        async with httpx.AsyncClient(timeout=25.0, headers=WB_HEADERS, proxy=proxy, follow_redirects=True) as client:
-            resp = await client.get(url)
-            if resp.status_code == 200:
-                data = resp.json()
-                pickups = data.get("value", {}).get("pickups", [])
-                if pickups:
-                    _cached_pickups_list = pickups
-                    _cached_pickups_time = now
-                    return pickups
-    except Exception as e:
-        logger.error(f"[WB-PICKUPS-LIST-ERROR] Не удалось загрузить каталог ПВЗ: {e}")
-
-    return _cached_pickups_list
-
-
-def normalize_address(addr: str) -> str:
-    """Упрощает адресную строку для надежного сопоставления."""
-    clean = addr.lower()
-    clean = re.sub(r"\b(город|г|улица|ул|дом|д|корпус|корп|строение|стр|помещение|пом)\b", " ", clean)
-    clean = re.sub(r"[^\w\d\s]", " ", clean)
-    return " ".join(clean.split())
-
-
-async def find_wb_id_by_address(target_address: str) -> int | None:
-    """Автоматический поиск ID ПВЗ в Wildberries по совпадению адреса."""
-    if not target_address:
-        return None
-
-    pickups = await get_all_wb_pickups()
-    if not pickups:
-        return None
-
-    norm_target = normalize_address(target_address)
-    target_words = set(norm_target.split())
-
-    best_id = None
-    best_score = 0
-
-    for p in pickups:
-        wb_addr = p.get("address", "")
-        if not wb_addr:
-            continue
-
-        norm_wb = normalize_address(wb_addr)
-        wb_words = set(norm_wb.split())
-
-        intersection = target_words.intersection(wb_words)
-        score = len(intersection)
-
-        if score > best_score and score >= max(2, len(target_words) - 2):
-            best_score = score
-            best_id = p.get("id")
-
-    return best_id
-
-
-async def search_wb_pickups(query: str, limit: int = 10) -> list[dict]:
-    """Быстрый поиск ПВЗ Wildberries по запросу (для админки)."""
-    pickups = await get_all_wb_pickups()
-    if not query or not pickups:
-        return []
-
-    words = [w for w in normalize_address(query).split() if len(w) > 1]
-    matches = []
-
-    for p in pickups:
-        full_text = f"{p.get('name', '')} {p.get('address', '')}".lower()
-        if all(w in full_text for w in words):
-            matches.append({
-                "wb_id": p.get("id"),
-                "name": p.get("name"),
-                "address": p.get("address"),
-                "coordinates": p.get("coordinates")
-            })
-            if len(matches) >= limit:
-                break
-
-    return matches
+    """Получает рейтинг одного ПВЗ через рабочий метод byids."""
+    ratings = await get_wb_ratings_by_ids([wb_id])
+    return ratings.get(wb_id)
 
 
 async def sync_all_pvz_wb_ratings():
-    """Синхронизирует рейтинги для всех активных ПВЗ в БД."""
+    """Синхронизирует рейтинги для всех активных ПВЗ с заполненным wb_id."""
     from app.core.database import SessionLocal
     from app.models.pvz import PVZ
     from app.services.websocket import broadcast_data_update
 
     db = SessionLocal()
     try:
-        pvz_list = db.scalars(select(PVZ).where(PVZ.is_active == True)).all()
-        if not pvz_list:
-            return
+        # Берём все ПВЗ, у которых задан wb_id
+        pvzs_with_id = db.scalars(
+            select(PVZ).where(PVZ.is_active == True, PVZ.wb_id.isnot(None))
+        ).all()
 
-        # 1. Если wb_id еще не заполнен — пробуем найти автоматически по адресу
-        for p in pvz_list:
-            if not p.wb_id and p.address:
-                found_id = await find_wb_id_by_address(p.address)
-                if found_id:
-                    p.wb_id = found_id
-                    logger.info(f"Для ПВЗ «{p.name}» автоматически найден WB ID: {found_id}")
-
-        pvzs_with_id = [p for p in pvz_list if p.wb_id]
         if not pvzs_with_id:
-            db.commit()
+            logger.info("[WB-RATING] Нет ПВЗ с заполненным wb_id для синхронизации.")
             return
 
         wb_ids = [p.wb_id for p in pvzs_with_id]
+        logger.info(f"[WB-RATING] Запрос рейтингов для WB ID: {wb_ids}")
+
         ratings_map = await get_wb_ratings_by_ids(wb_ids)
+        logger.info(f"[WB-RATING] Получен ответ от WB: {ratings_map}")
 
         now = datetime.now(timezone.utc)
         updated_any = False
 
         for p in pvzs_with_id:
             rate = ratings_map.get(p.wb_id)
-            if rate is None:
-                rate = await get_single_wb_rating(p.wb_id)
-
             if rate is not None:
                 p.rating = rate
                 p.rating_updated_at = now
                 updated_any = True
+                logger.info(f"[WB-RATING] Установлен рейтинг {rate} для ПВЗ {p.name} (WB ID {p.wb_id})")
 
         if updated_any:
             db.commit()
             broadcast_data_update("pvz_updated")
-            logger.info("Рейтинги ПВЗ с Wildberries успешно обновлены.")
+            logger.info(f"[WB-RATING] Успешно сохранены рейтинги для {len(pvzs_with_id)} ПВЗ.")
     except Exception as e:
         logger.error(f"[SYNC-WB-RATINGS] Ошибка автообновления: {e}")
         db.rollback()
@@ -228,8 +108,8 @@ async def sync_all_pvz_wb_ratings():
 
 async def auto_sync_wb_ratings_loop(interval_hours: int = 2):
     """Фоновый цикл автообновления рейтингов WB каждые N часов."""
-    # Ждем 15 секунд после запуска сервера, чтобы не блокировать стартовую инициализацию
-    await asyncio.sleep(15)
+    # Первый запуск через 5 секунд после старта сервера
+    await asyncio.sleep(5)
     while True:
         try:
             await sync_all_pvz_wb_ratings()
