@@ -114,6 +114,8 @@ app.add_middleware(
         "https://api.mrnikel.ru",
         "https://nikelpoint-frontend.vercel.app",
         "https://nikelpoint-backend.onrender.com",
+        "https://ais-dev-gsdgznsh67fbqxsrnezfrp-414963362615.europe-west3.run.app",
+        "https://ais-pre-gsdgznsh67fbqxsrnezfrp-414963362615.europe-west3.run.app",
         "http://localhost:5173",
         "http://127.0.0.1:5173",
         "http://192.168.0.102:5173",
